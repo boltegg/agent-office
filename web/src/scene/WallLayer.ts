@@ -246,6 +246,12 @@ export class WallLayer extends Container {
   private lastImagesKey = ''
   private imageSeq = 0
   private hoveredCropId: string | null = null
+  private lastAnimDrawSec = -1
+  private nightCityDrawn = false
+  private dayCityDrawn = false
+  private waterDrawn = false
+  private bellDrawn = false
+  private lastTvKey = ''
 
   private onItemClick?: (id: string) => void
   private onHoverTooltip: (tip: { text: string; x: number; y: number } | null) => void
@@ -542,6 +548,17 @@ export class WallLayer extends Container {
   }
 
   update(next: WallState, elapsedSec: number): void {
+    const prev = this.state
+    if (
+      prev.tv !== next.tv
+      || prev.night !== next.night
+      || prev.waterBusy !== next.waterBusy
+      || prev.bellKey !== next.bellKey
+      || prev.incident.variant !== next.incident.variant
+    ) {
+      this.lastAnimDrawSec = -1
+      this.lastTvKey = ''
+    }
     this.state = next
     this.visible = next.visible
     this.foregroundDecorations.visible = next.visible
@@ -779,92 +796,119 @@ export class WallLayer extends Container {
     this.mirrorReflection.visible = this.mirrorSkyMask.texture !== Texture.EMPTY
     const move = !prefersReducedMotion()
     const { night, tv, incident, waterBusy } = this.state
-    if (this.adventState && this.adventContainer.visible) this.drawAdvent(this.adventState, elapsedSec, move)
     const isIncident = incident.variant === 'incident'
+    const redrawVectors = this.lastAnimDrawSec < 0 || elapsedSec - this.lastAnimDrawSec >= 0.1
 
-    // 1. City windows
-    this.nightCityGfx.clear()
-    this.dayCityGfx.clear()
-    if (night > 0.05) {
-      this.nightCityGfx.alpha = night
-      this.reflectedNight.alpha = night * 0.8
-      for (let i = 0; i < LIGHTS.length; i++) {
-        const [pane, u, v, dur] = LIGHTS[i]
-        let op = 0.7
+    if (redrawVectors) {
+      this.lastAnimDrawSec = elapsedSec
+
+      if (this.adventState && this.adventContainer.visible) this.drawAdvent(this.adventState, elapsedSec, move)
+
+      // 1. City windows
+      if (night > 0.05) {
+        this.nightCityGfx.clear()
+        this.nightCityGfx.alpha = night
+        this.reflectedNight.alpha = night * 0.8
+        for (let i = 0; i < LIGHTS.length; i++) {
+          const [pane, u, v, dur] = LIGHTS[i]
+          let op = 0.7
+          if (move) {
+            const p = (elapsedSec % dur) / dur
+            const t1 = 0.5 + (i % 4) * 0.1
+            const t2 = 0.52 + (i % 4) * 0.1
+            if (p >= t2 && p < 0.95) op = 0
+            else if (p >= t1 && p < t2) op = 0.7 * (1 - (p - t1) / (t2 - t1))
+            else if (p >= 0.95) op = 0.7 * ((p - 0.95) / 0.05)
+          }
+          if (op > 0.01) {
+            const [lx, ly] = onGlass(GLASS[pane], u, v)
+            this.nightCityGfx.rect(lx, ly, 3, 4).fill({ color: 0xfde68a, alpha: op })
+          }
+        }
         if (move) {
-          const p = (elapsedSec % dur) / dur
-          const t1 = 0.5 + (i % 4) * 0.1
-          const t2 = 0.52 + (i % 4) * 0.1
-          if (p >= t2 && p < 0.95) op = 0
-          else if (p >= t1 && p < t2) op = 0.7 * (1 - (p - t1) / (t2 - t1))
-          else if (p >= 0.95) op = 0.7 * ((p - 0.95) / 0.05)
+          const p = (elapsedSec % 26) / 26
+          const [px, py] = onGlass(GLASS[0], -0.05 + p * 1.1, 0.12)
+          const blinkP = (elapsedSec % 1.2) / 1.2
+          const redAlpha = blinkP < 0.1 || blinkP > 0.9 ? 1 : 0
+          if (redAlpha > 0) this.nightCityGfx.circle(px, py, 2.5).fill({ color: 0xef4444, alpha: redAlpha })
+          this.nightCityGfx.circle(px - 6, py, 1.5).fill(0xf8fafc)
         }
-        if (op > 0.01) {
-          const [lx, ly] = onGlass(GLASS[pane], u, v)
-          this.nightCityGfx.rect(lx, ly, 3, 4).fill({ color: 0xfde68a, alpha: op })
+        this.nightCityDrawn = true
+      } else if (this.nightCityDrawn) {
+        this.nightCityGfx.clear()
+        this.nightCityDrawn = false
+      }
+
+      if (night < 0.95 && move) {
+        this.dayCityGfx.clear()
+        this.dayCityGfx.alpha = (1 - night) * 0.75
+        this.reflectedDay.alpha = this.dayCityGfx.alpha * 0.8
+        const clouds: Array<[number, number, number]> = [[0.1, 70, 0], [0.22, 95, -30], [0.05, 120, -70]]
+        for (let i = 0; i < clouds.length; i++) {
+          const [v, dur, begin] = clouds[i]
+          const pane = GLASS[i === 1 ? 1 : 0]
+          const p = (((elapsedSec - begin) % dur) + dur) % dur / dur
+          const [cx, cy] = onGlass(pane, -0.3 + p * 1.6, v)
+          this.dayCityGfx.ellipse(cx, cy, 34, 10).fill(0xffffff)
+          this.dayCityGfx.ellipse(cx - 14, cy - 6, 16, 9).fill(0xffffff)
+          this.dayCityGfx.ellipse(cx + 12, cy - 7, 18, 10).fill(0xffffff)
         }
+        this.dayCityDrawn = true
+      } else if (this.dayCityDrawn) {
+        this.dayCityGfx.clear()
+        this.dayCityDrawn = false
       }
-      if (move) {
-        const p = (elapsedSec % 26) / 26
-        const [px, py] = onGlass(GLASS[0], -0.05 + p * 1.1, 0.12)
-        const blinkP = (elapsedSec % 1.2) / 1.2
-        const redAlpha = blinkP < 0.1 || blinkP > 0.9 ? 1 : 0
-        if (redAlpha > 0) this.nightCityGfx.circle(px, py, 2.5).fill({ color: 0xef4444, alpha: redAlpha })
-        this.nightCityGfx.circle(px - 6, py, 1.5).fill(0xf8fafc)
-      }
-    }
 
-    if (night < 0.95 && move) {
-      this.dayCityGfx.alpha = (1 - night) * 0.75
-      this.reflectedDay.alpha = this.dayCityGfx.alpha * 0.8
-      const clouds: Array<[number, number, number]> = [[0.1, 70, 0], [0.22, 95, -30], [0.05, 120, -70]]
-      for (let i = 0; i < clouds.length; i++) {
-        const [v, dur, begin] = clouds[i]
-        const pane = GLASS[i === 1 ? 1 : 0]
-        const p = (((elapsedSec - begin) % dur) + dur) % dur / dur
-        const [cx, cy] = onGlass(pane, -0.3 + p * 1.6, v)
-        this.dayCityGfx.ellipse(cx, cy, 34, 10).fill(0xffffff)
-        this.dayCityGfx.ellipse(cx - 14, cy - 6, 16, 9).fill(0xffffff)
-        this.dayCityGfx.ellipse(cx + 12, cy - 7, 18, 10).fill(0xffffff)
-      }
-    }
-
-    // 2. Deploy TV
-    this.tvContainer.visible = !isIncident
-    if (!isIncident) {
-      this.drawTv(tv, elapsedSec, move)
-    }
-
-    // 3. Water cooler bubbles
-    this.waterGfx.clear()
-    if (waterBusy && move) {
-      const xs = [843, 852, 861]
-      for (let i = 0; i < xs.length; i++) {
-        const dur = 1.6 + i * 0.3
-        const p = (((elapsedSec - i * 0.5) % dur) + dur) % dur / dur
-        const cy = BOTTLE.y + BOTTLE.h - p * (BOTTLE.h - 4)
-        const alpha = p < 0.5 ? p * 2 * 0.9 : (1 - p) * 2 * 0.9
-        this.waterGfx.circle(xs[i], cy, 2.6).stroke({ color: 0xf0f9ff, width: 1.4, alpha })
-      }
-    }
-
-    // 4. Bell sound waves. The bell itself stays fixed in every season/theme.
-    const ringAge = this.bellRingStartSec >= 0 ? elapsedSec - this.bellRingStartSec : -1
-    const ringing = ringAge >= 0 && ringAge < 2.4
-    this.bellWavesGfx.clear()
-    if (ringing && move) {
-      for (const begin of [0, 0.35]) {
-        const wAge = ringAge - begin
-        if (wAge >= 0 && wAge < 2.1) {
-          const wp = (wAge % 0.7) / 0.7
-          const alpha = wp < 0.5 ? wp * 2 : (1 - wp) * 2
-          const dx = wp * 8
-          const x0 = BELL.x + BELL.w + 4 + dx
-          const y0 = BELL.y + 6
-          this.bellWavesGfx.moveTo(x0, y0)
-          this.bellWavesGfx.quadraticCurveTo(x0 + 8, y0 + 14, x0, y0 + 28)
-          this.bellWavesGfx.stroke({ color: 0xfde68a, width: 2.5, alpha, cap: 'round' })
+      // 2. Deploy TV
+      this.tvContainer.visible = !isIncident
+      if (!isIncident) {
+        if (tv !== 'shipped' || this.lastTvKey !== 'shipped') {
+          this.drawTv(tv, elapsedSec, move)
+          this.lastTvKey = tv
         }
+      } else {
+        this.lastTvKey = ''
+      }
+
+      // 3. Water cooler bubbles
+      if (waterBusy && move) {
+        this.waterGfx.clear()
+        const xs = [843, 852, 861]
+        for (let i = 0; i < xs.length; i++) {
+          const dur = 1.6 + i * 0.3
+          const p = (((elapsedSec - i * 0.5) % dur) + dur) % dur / dur
+          const cy = BOTTLE.y + BOTTLE.h - p * (BOTTLE.h - 4)
+          const alpha = p < 0.5 ? p * 2 * 0.9 : (1 - p) * 2 * 0.9
+          this.waterGfx.circle(xs[i], cy, 2.6).stroke({ color: 0xf0f9ff, width: 1.4, alpha })
+        }
+        this.waterDrawn = true
+      } else if (this.waterDrawn) {
+        this.waterGfx.clear()
+        this.waterDrawn = false
+      }
+
+      // 4. Bell sound waves. The bell itself stays fixed in every season/theme.
+      const ringAge = this.bellRingStartSec >= 0 ? elapsedSec - this.bellRingStartSec : -1
+      const ringing = ringAge >= 0 && ringAge < 2.4
+      if (ringing && move) {
+        this.bellWavesGfx.clear()
+        for (const begin of [0, 0.35]) {
+          const wAge = ringAge - begin
+          if (wAge >= 0 && wAge < 2.1) {
+            const wp = (wAge % 0.7) / 0.7
+            const alpha = wp < 0.5 ? wp * 2 : (1 - wp) * 2
+            const dx = wp * 8
+            const x0 = BELL.x + BELL.w + 4 + dx
+            const y0 = BELL.y + 6
+            this.bellWavesGfx.moveTo(x0, y0)
+            this.bellWavesGfx.quadraticCurveTo(x0 + 8, y0 + 14, x0, y0 + 28)
+            this.bellWavesGfx.stroke({ color: 0xfde68a, width: 2.5, alpha, cap: 'round' })
+          }
+        }
+        this.bellDrawn = true
+      } else if (this.bellDrawn) {
+        this.bellWavesGfx.clear()
+        this.bellDrawn = false
       }
     }
 

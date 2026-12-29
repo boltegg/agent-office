@@ -36,7 +36,6 @@ type Client struct {
 	HTTP                  *http.Client
 	Timeout               time.Duration
 	Now                   func() time.Time
-	UpdateHiredTranscript func(paneID, path string) bool
 }
 
 func (c *Client) requestTimeout() time.Duration {

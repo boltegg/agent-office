@@ -2,89 +2,23 @@ package main
 
 import (
 	"bytes"
-	"context"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
-	"github.com/alexpalyan/agent-office/internal/agy"
 	"github.com/alexpalyan/agent-office/internal/auth"
 	"github.com/alexpalyan/agent-office/internal/chat"
 	"github.com/alexpalyan/agent-office/internal/config"
-	"github.com/alexpalyan/agent-office/internal/control"
-	"github.com/alexpalyan/agent-office/internal/hire"
 	"github.com/alexpalyan/agent-office/internal/hook"
 	"github.com/alexpalyan/agent-office/internal/install"
-	"github.com/alexpalyan/agent-office/internal/state"
 	"github.com/alexpalyan/agent-office/internal/statedb"
-	"github.com/alexpalyan/agent-office/internal/zentty"
 )
-
-func TestAnswerInterruptRejectsPromptMode(t *testing.T) {
-	if os.Getenv("AGENT_OFFICE_TEST_BAD_INTERRUPT_PROMPT") == "1" {
-		runAnswerCLI([]string{"pn_01234567-89ab-cdef-0123-456789abcdef", "--interrupt", "--prompt", "prompt", "1"})
-		return
-	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestAnswerInterruptRejectsPromptMode$")
-	cmd.Env = append(os.Environ(), "AGENT_OFFICE_TEST_BAD_INTERRUPT_PROMPT=1")
-	output, err := cmd.CombinedOutput()
-	exit, ok := err.(*exec.ExitError)
-	if !ok || exit.ExitCode() != 1 || !strings.Contains(string(output), `"reason":"bad-request"`) {
-		t.Fatalf("exit=%v output=%s; want bad-request and exit 1", err, output)
-	}
-}
-
-func TestCLIStatePaneSourceFindsMissingAndUnavailable(t *testing.T) {
-	defer zentty.SetPaneSource(nil)
-	home := t.TempDir()
-	key := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	const paneJSON = `{"origin":"work","sessionId":"known","tool":"claude","paneId":"pn_12345678-1234-1234-1234-123456789abc","worklaneId":"wl_12345678-1234-1234-1234-123456789abc","socket":"/tmp/zentty.sock","cli":"/usr/bin/zentty","token":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","updatedAt":1}`
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		if r.Header.Get("X-Office-Signature") != hook.SignBytes(key, r.Method, r.URL.RequestURI(), r.Header.Get("X-Office-Timestamp"), body) {
-			http.Error(w, "signature", http.StatusUnauthorized)
-			return
-		}
-		switch r.URL.Path {
-		case "/state/panes":
-			_, _ = w.Write([]byte(`{"panes":[` + paneJSON + `]}`))
-		case "/state/panes/known":
-			_, _ = w.Write([]byte(paneJSON))
-		default:
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = w.Write([]byte(`{"reason":"not-found"}`))
-		}
-	}))
-	defer srv.Close()
-	if err := auth.WriteClientConfig(home, auth.ClientConfig{Name: "work", URL: srv.URL, Key: key}); err != nil {
-		t.Fatal(err)
-	}
-	if err := setClientPaneSource(home); err != nil {
-		t.Fatal(err)
-	}
-	record, ok, err := zentty.LookupPaneRecord(home, "known")
-	if err != nil || !ok || record.SessionID != "known" {
-		t.Fatalf("found pane=%+v ok=%v err=%v", record, ok, err)
-	}
-	if _, ok, err := zentty.LookupPaneRecord(home, "missing"); ok || err != nil {
-		t.Fatalf("missing pane ok=%v err=%v", ok, err)
-	}
-	zentty.SetPaneSource(nil)
-	if err := auth.WriteClientConfig(home, auth.ClientConfig{Name: "work", URL: "http://127.0.0.1:1", Key: key}); err != nil {
-		t.Fatal(err)
-	}
-	if err := setClientPaneSource(home); err == nil || !strings.Contains(err.Error(), "server-unavailable") {
-		t.Fatalf("unavailable error=%v", err)
-	}
-}
 
 func TestPreparePromptQueuePrunesExpiredPromptsAndClearsInterrupts(t *testing.T) {
 	home := t.TempDir()
@@ -117,59 +51,6 @@ func TestPreparePromptQueuePrunesExpiredPromptsAndClearsInterrupts(t *testing.T)
 	}
 }
 
-func TestInteractionErrorPayloadIncludesScreen(t *testing.T) {
-	payload := interactionErrorPayload(&hire.ScreenError{Reason: "agent-not-started", Screen: "Codex editor state"})
-	if payload["status"] != "error" || payload["reason"] != "agent-not-started" || payload["screen"] != "Codex editor state" {
-		t.Fatalf("interaction error payload = %#v", payload)
-	}
-}
-
-func TestHireCLIInvalidBinPayloadUsesStableReasonAndDetail(t *testing.T) {
-	detail := `invalid-agent-bin: --bin="relative/codex" (path must be absolute)`
-	stderr, payload := hireCLIErrorPayload(detail)
-	if stderr != detail || payload["reason"] != "invalid-agent-bin" || payload["detail"] != detail || payload["status"] != "error" {
-		t.Fatalf("stderr=%q payload=%#v", stderr, payload)
-	}
-}
-
-func TestWaitAndAnswerHelp(t *testing.T) {
-	waitOutput := captureStdout(t, func() { runWaitCLI([]string{"--help"}) })
-	answerOutput := captureStdout(t, func() { runAnswerCLI([]string{"--help"}) })
-	dismissOutput := captureStdout(t, func() { runDismissCLI([]string{"--help"}) })
-	interruptOutput := captureStdout(t, func() { runInterruptCLI([]string{"--help"}) })
-	hiredOutput := captureStdout(t, func() { runHiredCLI([]string{"--help"}) })
-	for _, want := range []string{"Usage: agent-office wait", "--for STATES", "--timeout DURATION", "--tail LINES", `"event":"waiting"`, `"options":[]`, `"event":"timeout"`, "Exit codes: 0", "1 error", "2 timeout", "invalid-pane", "no-agent"} {
-		if !strings.Contains(waitOutput, want) {
-			t.Errorf("wait --help missing %q:\n%s", want, waitOutput)
-		}
-	}
-	for _, want := range []string{"Usage: agent-office answer", "--prompt <promptId>", "-- <text>", `"status":"answered"`, `"status":"error"`, "Exit codes: 0", "1 error", "2 timeout", "hired-cannot-answer", "composer-not-empty", "session-open-elsewhere", "agent-not-started"} {
-		if !strings.Contains(answerOutput, want) {
-			t.Errorf("answer --help missing %q:\n%s", want, answerOutput)
-		}
-	}
-	if !strings.Contains(dismissOutput, "Usage: agent-office dismiss <paneId>") || !strings.Contains(dismissOutput, "hired-cannot-dismiss") {
-		t.Errorf("dismiss --help missing usage or error reason:\n%s", dismissOutput)
-	}
-	for _, want := range []string{"Usage: agent-office interrupt <paneId>", "--timeout duration", "Exit codes: 0 interrupted", "does not stop background processes"} {
-		if !strings.Contains(interruptOutput, want) {
-			t.Errorf("interrupt --help missing %q:\n%s", want, interruptOutput)
-		}
-	}
-	if !strings.Contains(answerOutput, "--interrupt") || !strings.Contains(answerOutput, "--timeout DURATION") || !strings.Contains(answerOutput, "background processes it started can keep running") {
-		t.Errorf("answer --help missing interrupt options:\n%s", answerOutput)
-	}
-	if !strings.Contains(hiredOutput, "resumeFailed") {
-		t.Errorf("hired --help does not document resumeFailed:\n%s", hiredOutput)
-	}
-	if !strings.Contains(hire.CLIHelp(), "agent-office hired") || !strings.Contains(hire.CLIHelp(), "full paneId") {
-		t.Error("hire --help does not direct users to the full pane ID from hired")
-	}
-	if !helpFlagRequested([]string{"pn_example", "--help"}) || helpFlagRequested([]string{"pn_example", "--", "--help"}) {
-		t.Fatal("help flag parsing did not stop at the text delimiter")
-	}
-}
-
 func captureStdout(t *testing.T, fn func()) string {
 	t.Helper()
 	old := os.Stdout
@@ -187,64 +68,6 @@ func captureStdout(t *testing.T, fn func()) string {
 		t.Fatal(err)
 	}
 	return string(out)
-}
-
-func TestProcessAgyLogEntryChecksSurfacedScreenAndClearsResolvedMenu(t *testing.T) {
-	const sessionID = "antigravity:log-session"
-	office := state.NewOffice(120, nil, nil, nil)
-	_, _ = office.IngestEvent(map[string]any{
-		"type": "session_started", "sessionId": sessionID, "client": "antigravity",
-	})
-	_, _ = office.IngestEvent(map[string]any{
-		"type": "agent_working", "sessionId": sessionID, "tool": "run_command", "step": 9,
-	})
-	calls := make(chan int, 2)
-	attempt := 0
-	processAgyLogEntry(office, agy.LogEntry{Kind: "surfacing", Step: 9}, func(ctx context.Context, id string) (*control.ScreenMenu, control.Result) {
-		if id != sessionID {
-			t.Errorf("inspected session = %q, want %q", id, sessionID)
-		}
-		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > agyMenuInspectTimeout {
-			t.Errorf("inspect attempt must have its own short timeout")
-		}
-		attempt++
-		calls <- attempt
-		if attempt == 1 {
-			return nil, control.Result{Reason: "no-menu"}
-		}
-		return &control.ScreenMenu{
-			Kind: "agy-permission", Question: "Grant requested permission?",
-			Options: []control.ScreenOption{{Key: "1", Label: "Yes", Safe: true, Selected: true}, {Key: "2", Label: "No", Safe: true}},
-		}, control.Result{OK: true}
-	})
-	for want := 1; want <= 2; want++ {
-		select {
-		case got := <-calls:
-			if got != want {
-				t.Fatalf("inspect attempt = %d, want %d", got, want)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("timed out waiting for inspect attempt %d", want)
-		}
-	}
-	var session state.Session
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		session = office.SessionsList(false)[0]
-		if session.Main.NeedsYou != nil && session.Main.NeedsYou.Kind == "screen-menu" {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if session.Main.NeedsYou == nil || session.Main.NeedsYou.Kind != "screen-menu" {
-		t.Fatalf("surfacing did not replace fallback with screen menu: %+v", session.Main)
-	}
-
-	processAgyLogEntry(office, agy.LogEntry{Kind: "resolved", ConversationID: "log-session", Step: 9}, nil)
-	session = office.SessionsList(false)[0]
-	if session.Main.State != "working" || session.Main.NeedsYou != nil {
-		t.Fatalf("resolved did not clear screen menu: %+v", session.Main)
-	}
 }
 
 func execDoctorTest(rt config.Runtime, paths install.Paths, healthFn func(string, int) healthCheckResult, out *bytes.Buffer) {
@@ -651,55 +474,5 @@ func TestParseJoinArgsMatchesPairOutput(t *testing.T) {
 	opts, err = parseJoinArgs([]string{"--url=http://localhost:3334", "--code=abcdef012345", "--copy"})
 	if err != nil || opts.URL != "http://localhost:3334" || opts.Code != "abcdef012345" || !opts.ForceCopy {
 		t.Fatalf("explicit flags failed: (%+v, %v)", opts, err)
-	}
-}
-
-func TestShouldWaitForAgyModelsOnlyForInstalledAgyListOrConcreteModel(t *testing.T) {
-	tests := []struct {
-		name            string
-		parsed          hire.CLIOptions
-		available, want bool
-	}{
-		{name: "list waits when agy is installed", parsed: hire.CLIOptions{List: true}, available: true, want: true},
-		{name: "list skips wait when agy is absent", parsed: hire.CLIOptions{List: true}, want: false},
-		{name: "concrete agy model waits", parsed: hire.CLIOptions{Agent: "agy", Model: "gemini-helium"}, available: true, want: true},
-		{name: "agy default does not wait", parsed: hire.CLIOptions{Agent: "agy", Model: "default"}, available: true, want: false},
-		{name: "other agent does not wait", parsed: hire.CLIOptions{Agent: "claude", Model: "specific"}, available: true, want: false},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			if got := shouldWaitForAgyModels(test.parsed, test.available); got != test.want {
-				t.Fatalf("shouldWaitForAgyModels=%t, want %t", got, test.want)
-			}
-		})
-	}
-}
-
-func TestPrepareWorklaneCatalogBeforeSessionRestore(t *testing.T) {
-	office := state.NewOffice(120, nil, nil, nil)
-	catalog := zentty.NewWorklaneCatalog(t.TempDir(), func(string) (string, error) { return "", errors.New("no CLI") })
-	restored := false
-	prepareWorklaneCatalog(context.Background(), office, catalog, func() {
-		restored = true
-		if office.WorklaneFor == nil {
-			t.Fatal("worklane lookup was not installed before restoring sessions")
-		}
-		if _, errText := office.IngestEvent(map[string]any{"type": "session_turn_end", "sessionId": "restored-session"}); errText != "" {
-			t.Fatal(errText)
-		}
-	})
-	if !restored {
-		t.Fatal("session restore did not run")
-	}
-	if len(office.SessionsList(false)) != 1 {
-		t.Fatalf("restored sessions = %#v", office.SessionsList(false))
-	}
-}
-
-func TestInteractionErrorPayloadIncludesFullPaneID(t *testing.T) {
-	fullID := "pn_01234567-89ab-cdef-0123-456789abcdef"
-	payload := interactionErrorPayload(&hire.PaneResolutionError{Reason: "pane-id-incomplete", FullPaneID: fullID})
-	if payload["reason"] != "pane-id-incomplete" || payload["paneId"] != fullID {
-		t.Fatalf("incomplete pane error payload=%#v", payload)
 	}
 }

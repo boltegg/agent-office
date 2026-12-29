@@ -31,8 +31,8 @@ export type StaticRoomId =
   | 'server-room'
   | 'lunch-room'
 
-export type WorklaneRoomId = `worklane:${string}`
-export type RoomId = StaticRoomId | WorklaneRoomId
+export type ProjectRoomId = `project:${string}`
+export type RoomId = StaticRoomId | ProjectRoomId
 
 export interface Waypoint {
   id: string
@@ -124,8 +124,8 @@ export interface Room {
   landmarks?: RoomLandmark[]
   /** true while the layout was placed without art: re-place it with /?helper when the art lands */
   provisional?: boolean
-  /** Present on a physical room cloned from the office for a Zentty Worklane. */
-  worklaneId?: string
+  /** Present on a physical room cloned from the office for a project. */
+  projectId?: string
 }
 
 /** The room every other room opens onto */
@@ -546,7 +546,7 @@ export function findRoomPath(from: RoomId, to: RoomId): RoomId[] {
 
   while (queue.length > 0) {
     const { room, path } = queue.shift()!
-    if (typeof room === 'string' && room.startsWith('worklane:')) continue
+    if (typeof room === 'string' && room.startsWith('project:')) continue
     const connections = ROOMS[room as StaticRoomId].connections
 
     for (const conn of connections) {

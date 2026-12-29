@@ -43,7 +43,7 @@
  * answered by the chat bot). Incident mode hears the same signals in App.tsx.
  */
 
-import { Agent, AgentScene, type EffectKind, OfficeEvent, Position, SignalEvent, SnapshotAgent, ServerHealth, SessionInfo, SessionMain, MainState, NeedsYou, AGENT_CONFIGS } from './types'
+import { Agent, AgentScene, type EffectKind, OfficeEvent, Position, ProjectInfo, SignalEvent, SnapshotAgent, ServerHealth, SessionInfo, SessionMain, MainState, NeedsYou, AGENT_CONFIGS } from './types'
 import { ROOMS, AgentSpot, HUB_ROOM, OFFICE_ROOM, doorTo, getFreeSpot, type RoomId } from './rooms'
 import {
   beginTransfer, stepTransfer, settleTransfer, planRoomMoves, heldSpotIds, roomOf, inOffice,
@@ -51,7 +51,7 @@ import {
 } from './roomTransfer'
 import { LUNCH_ROOM, SERVER_ROOM } from './roomRules'
 import type { RoomCatalog } from './roomCatalog'
-import { findSpotInRoom, getFreeSpotInRoom, getRoom, isOfficeLayoutRoom, worklaneRoomId } from './roomCatalog'
+import { findSpotInRoom, getFreeSpotInRoom, getRoom, isOfficeLayoutRoom, projectRoomId } from './roomCatalog'
 import {
   mainId, isMainAgent, isFreeMain, isHardNeedsYou, needsYouLabel, agentStateFor,
   completionStats, summarise, projectFromCwd, countRunningTasks,
@@ -235,7 +235,7 @@ export interface OfficeEnv {
    * below asks this first.
    */
   openRooms?: ReadonlySet<RoomId>
-  /** Static rooms plus the active and draining Worklane room definitions. */
+  /** Static rooms plus the active and draining project room definitions. */
   roomCatalog?: RoomCatalog
 }
 
@@ -247,7 +247,7 @@ export type OfficeAction =
   | { type: 'shout_over'; seq: number }
   /** The person picked a room on the stage (floor plan, door): the boss walks there (back to his desk for the office) */
   | { type: 'boss_go'; room: RoomId }
-  | { type: 'worklane_catalog'; worklaneIds: string[] }
+  | { type: 'projects_sync'; projects: ProjectInfo[] }
   /**
    * session_ended's grace is over: that session's Claude clocks out. `endedAt`
    * is the end it was scheduled for (the timer is never cancelled), so the
@@ -329,12 +329,12 @@ function occupiedSpotIds(agents: Agent[]): Set<string> {
 }
 
 /** The filing cabinet for browsing roles when it is free, otherwise the first free desk */
-export function pickSpot(agents: Agent[], role: string, worklaneId?: string, catalog?: RoomCatalog): AgentSpot | null {
-  return pickSpotInRoom(agents, role, worklaneId, catalog)
+export function pickSpot(agents: Agent[], role: string, projectId?: string, catalog?: RoomCatalog): AgentSpot | null {
+  return pickSpotInRoom(agents, role, projectId, catalog)
 }
 
-function pickSpotInRoom(agents: Agent[], role: string, worklaneId: string | undefined, catalog?: RoomCatalog): AgentSpot | null {
-  const roomId = worklaneId && catalog?.has(worklaneRoomId(worklaneId)) ? worklaneRoomId(worklaneId) : OFFICE_ROOM
+function pickSpotInRoom(agents: Agent[], role: string, projectId: string | undefined, catalog?: RoomCatalog): AgentSpot | null {
+  const roomId = projectId && catalog?.has(projectRoomId(projectId)) ? projectRoomId(projectId) : OFFICE_ROOM
   const occupants = agents.filter(agent => agent.assignedRoom === roomId && agent.state !== 'completed')
   const taken = new Set(occupants.map(agent => agent.assignedSpotId).filter((id): id is string => !!id))
   // The boss's desk is reserved in every physical office room.
@@ -345,25 +345,25 @@ function pickSpotInRoom(agents: Agent[], role: string, worklaneId: string | unde
   return room.agentSpots.find(spot => spot.type === 'desk' && !taken.has(spot.id)) ?? null
 }
 
-function assignSessionWorklane(state: OfficeState, sessionId: string, worklaneId: string | undefined, env: OfficeEnv): OfficeState {
+function assignSessionProject(state: OfficeState, sessionId: string, projectId: string | undefined, env: OfficeEnv): OfficeState {
   let cur = state
   for (const agent of state.agents) {
-    if (agent.sessionId === sessionId && agent.id !== BOSS_ID) cur = assignAgentWorklane(cur, agent.id, worklaneId, env)
+    if (agent.sessionId === sessionId && agent.id !== BOSS_ID) cur = assignAgentProject(cur, agent.id, projectId, env)
   }
   return cur
 }
 
-function assignAgentWorklane(state: OfficeState, agentId: string, worklaneId: string | undefined, env: OfficeEnv): OfficeState {
+function assignAgentProject(state: OfficeState, agentId: string, projectId: string | undefined, env: OfficeEnv): OfficeState {
   const agent = state.agents.find(candidate => candidate.id === agentId)
   if (!agent || agent.id === BOSS_ID) return state
-  const roomId = worklaneId && env.roomCatalog?.has(worklaneRoomId(worklaneId)) ? worklaneRoomId(worklaneId) : OFFICE_ROOM
-  if (agent.worklaneId === worklaneId && agent.assignedRoom === roomId && findSpotInRoom(roomId, agent.assignedSpotId, env.roomCatalog)) return state
+  const roomId = projectId && env.roomCatalog?.has(projectRoomId(projectId)) ? projectRoomId(projectId) : OFFICE_ROOM
+  if (agent.projectId === projectId && agent.assignedRoom === roomId && findSpotInRoom(roomId, agent.assignedSpotId, env.roomCatalog)) return state
   const spot = agent.assignedRoom === roomId
     ? findSpotInRoom(roomId, agent.assignedSpotId, env.roomCatalog)?.spot
-    : pickSpotInRoom(state.agents.filter(other => other.id !== agent.id), agent.role, worklaneId, env.roomCatalog)
+    : pickSpotInRoom(state.agents.filter(other => other.id !== agent.id), agent.role, projectId, env.roomCatalog)
   if (!spot) return state
   const target = { x: spot.x, y: spot.y }
-  const updated: Agent = { ...agent, worklaneId, assignedRoom: roomId, assignedSpotId: spot.id, deskPosition: target, spriteFacing: spot.spriteFacing ?? agent.spriteFacing }
+  const updated: Agent = { ...agent, projectId, assignedRoom: roomId, assignedSpotId: spot.id, deskPosition: target, spriteFacing: spot.spriteFacing ?? agent.spriteFacing }
   let next: Agent = updated
   let nextMeta = state.meta[agent.id] ?? newMeta(env.now)
   if (roomId !== agent.assignedRoom && isOfficeLayoutRoom(agent.room, env.roomCatalog)) {
@@ -374,19 +374,136 @@ function assignAgentWorklane(state: OfficeState, agentId: string, worklaneId: st
   return { ...state, agents: state.agents.map(current => current.id === agent.id ? next : current), meta: { ...state.meta, [agent.id]: nextMeta } }
 }
 
-function seatKnownWorklaneAgents(state: OfficeState, activeIds: ReadonlySet<string>, env: OfficeEnv): OfficeState {
+function seatKnownProjectAgents(state: OfficeState, activeIds: ReadonlySet<string>, env: OfficeEnv): OfficeState {
   let cur = state
   const visitedSessions = new Set<string>()
   for (const agent of state.agents) {
-    if (!agent.worklaneId || !activeIds.has(agent.worklaneId) || agent.id === BOSS_ID) continue
-    if (!env.roomCatalog?.has(worklaneRoomId(agent.worklaneId))) continue
+    if (!agent.projectId || !activeIds.has(agent.projectId) || agent.id === BOSS_ID) continue
+    if (!env.roomCatalog?.has(projectRoomId(agent.projectId))) continue
     if (agent.sessionId && !visitedSessions.has(agent.sessionId)) {
       visitedSessions.add(agent.sessionId)
-      cur = assignSessionWorklane(cur, agent.sessionId, agent.worklaneId, env)
+      cur = assignSessionProject(cur, agent.sessionId, agent.projectId, env)
     }
-    else if (agent.assignedRoom !== worklaneRoomId(agent.worklaneId)) cur = assignAgentWorklane(cur, agent.id, agent.worklaneId, env)
+    else if (agent.assignedRoom !== projectRoomId(agent.projectId)) cur = assignAgentProject(cur, agent.id, agent.projectId, env)
   }
   return cur
+}
+
+/**
+ * Sync persistent project team members into the office without duplicates:
+ * if a member has a live `main-<sessionId>` character, attach member metadata
+ * to it and drop any `member-<id>` placeholder; otherwise ensure a persistent
+ * `member-<id>` character is seated in the project room.
+ */
+function syncProjectMembers(state: OfficeState, projects: readonly ProjectInfo[], env: OfficeEnv): OfficeResult {
+  let cur = state
+  const effects: OfficeEffect[] = []
+  const activeMemberIds = new Set<string>()
+
+  for (const project of projects) {
+    const members = project.members ?? []
+    for (const m of members) {
+      activeMemberIds.add(m.id)
+      const cfg = cfgFor(m.role)
+      const placeholderId = `member-${m.id}`
+      const liveMainId = m.sessionId ? mainId(m.sessionId) : null
+      const liveMain = liveMainId ? cur.agents.find(a => a.id === liveMainId && a.state !== 'completed') : undefined
+      const memberFields: Partial<Agent> = {
+        memberId: m.id,
+        projectId: project.id,
+        project: project.name,
+        role: m.role,
+        name: m.name,
+        assignedScope: m.assignedScope || undefined,
+        isDefaultLead: m.isDefaultLead || undefined,
+        model: m.model || undefined,
+        color: cfg.color,
+        emoji: cfg.emoji,
+      }
+
+      if (liveMain) {
+        // Drop any placeholder if a live session character now owns this member slot.
+        if (cur.agents.some(a => a.id === placeholderId)) {
+          cur = {
+            ...cur,
+            agents: cur.agents.filter(a => a.id !== placeholderId),
+            lobby: cur.lobby.filter(x => x !== placeholderId),
+            meta: without(cur.meta, placeholderId),
+            pendingStatus: without(cur.pendingStatus, placeholderId),
+          }
+        }
+        cur = {
+          ...cur,
+          agents: cur.agents.map(a => a.id === liveMain.id ? { ...a, ...memberFields } : a),
+        }
+        cur = assignAgentProject(cur, liveMain.id, project.id, env)
+        continue
+      }
+
+      const existing = cur.agents.find(a => a.memberId === m.id || a.id === placeholderId)
+      const wantedMainState: MainState = m.status === 'working' ? 'working' : 'idle'
+      // If a default lead's chat was reset (m.sessionId is now empty), detach the
+      // old live main-<sid> character so a fresh unbound lead slot is seated.
+      if (!liveMain && existing && isMainAgent(existing) && existing.state !== 'completed') {
+        const detached = completeAgent(cur, existing.id, t('ui.office.clockedOut'), env, true)
+        cur = {
+          ...detached.state,
+          agents: detached.state.agents.map(a => a.id === existing.id
+            ? { ...a, memberId: undefined, isDefaultLead: undefined, assignedScope: undefined }
+            : a),
+        }
+        effects.push(...detached.effects)
+      }
+      const reusable = cur.agents.find(a => (a.memberId === m.id || a.id === placeholderId) && !isMainAgent(a))
+      if (reusable && reusable.state !== 'completed') {
+        const nextState = (reusable.state === 'idle' || reusable.state === 'working')
+          ? (m.status === 'working' ? 'working' : 'idle')
+          : reusable.state
+        cur = {
+          ...cur,
+          agents: cur.agents.map(a => a.id === reusable.id ? {
+            ...a,
+            ...memberFields,
+            state: nextState,
+            mainState: wantedMainState,
+            statusText: a.state === 'coffee-break' ? a.statusText : (m.status === 'working' ? t('ui.office.working') : t('ui.office.turnOver')),
+          } : a),
+        }
+        cur = assignAgentProject(cur, reusable.id, project.id, env)
+      } else {
+        const r = spawnAgent(cur, {
+          id: placeholderId,
+          name: m.name,
+          role: m.role,
+          task: m.assignedScope ? `${m.role} · ${m.assignedScope}` : m.role,
+          statusText: m.status === 'working' ? t('ui.office.working') : t('ui.office.turnOver'),
+          project: project.name,
+          projectId: project.id,
+          memberId: m.id,
+          assignedScope: m.assignedScope || undefined,
+          isDefaultLead: m.isDefaultLead || undefined,
+          model: m.model || undefined,
+          preferredSpotId: m.isDefaultLead ? CLAUDE_HOME_SPOT : undefined,
+        }, env, false)
+        cur = r.state
+        effects.push(...r.effects)
+        cur = applyMain(cur, placeholderId, { mainState: wantedMainState }, env)
+      }
+    }
+  }
+
+  for (const agent of cur.agents) {
+    if (!agent.memberId || activeMemberIds.has(agent.memberId) || agent.state === 'completed') continue
+    if (isMainAgent(agent)) {
+      cur = { ...cur, agents: cur.agents.map(a => a.id === agent.id ? { ...a, memberId: undefined, isDefaultLead: undefined, assignedScope: undefined } : a) }
+      continue
+    }
+    const r = completeAgent(cur, agent.id, t('ui.office.clockedOut'), env, true)
+    cur = r.state
+    effects.push(...r.effects)
+  }
+
+  return { state: cur, effects }
 }
 
 /**
@@ -553,7 +670,10 @@ interface SpawnFields {
   preferredSpotId?: string
   statusText?: string
   model?: string
-  worklaneId?: string
+  projectId?: string
+  memberId?: string
+  assignedScope?: string
+  isDefaultLead?: boolean
 }
 
 /**
@@ -583,13 +703,16 @@ function spawnAgent(state: OfficeState, raw: SpawnFields, env: OfficeEnv, announ
   const cfg = cfgFor(role)
   const effects: OfficeEffect[] = []
   const origin = originOf(raw.sessionId, raw.origin)
-  const worklaneId = raw.worklaneId ?? (raw.sessionId ? state.agents.find(a => a.id === mainId(raw.sessionId!))?.worklaneId : undefined)
-  const assignedRoom = worklaneId && env.roomCatalog?.has(worklaneRoomId(worklaneId)) ? worklaneRoomId(worklaneId) : OFFICE_ROOM
+  const projectId = raw.projectId ?? (raw.sessionId ? state.agents.find(a => a.id === mainId(raw.sessionId!))?.projectId : undefined)
+  const assignedRoom = projectId && env.roomCatalog?.has(projectRoomId(projectId)) ? projectRoomId(projectId) : OFFICE_ROOM
   const common = {
     sessionId: raw.sessionId,
     ...(origin ? { origin } : {}),
     project: raw.project,
-    worklaneId,
+    projectId,
+    memberId: raw.memberId,
+    assignedScope: raw.assignedScope,
+    isDefaultLead: raw.isDefaultLead,
     assignedRoom,
     unread: raw.unread || undefined,
     ...(raw.model ? { model: raw.model } : {}),
@@ -603,7 +726,7 @@ function spawnAgent(state: OfficeState, raw: SpawnFields, env: OfficeEnv, announ
   const preferred = raw.preferredSpotId
     ? getRoom(assignedRoom, env.roomCatalog).agentSpots.find(s => s.id === raw.preferredSpotId && !occupiedSpotIds(laneAgents).has(s.id)) ?? null
     : null
-  const spot = preferred ?? pickSpotInRoom(state.agents, role, worklaneId, env.roomCatalog)
+  const spot = preferred ?? pickSpotInRoom(state.agents, role, projectId, env.roomCatalog)
   if (spot) {
     // hiredAt from the env clock, so the same event reduced twice gives the same agent
     const base = createAgent({ id, name, role, task, spot, hiredAt: env.now })
@@ -915,7 +1038,7 @@ interface SessionFields {
   model?: string
   origin?: string
   main?: SessionMain
-  worklaneId?: string
+  projectId?: string
 }
 
 /**
@@ -950,7 +1073,7 @@ function ensureClaude(state: OfficeState, sessionId: string, info: SessionFields
     id, name: tool ?? cfg.title, role: CLAUDE_ROLE,
     task: `${tool ?? 'Claude Code'}${project ? ` · ${project}` : ''}`,
     statusText: t('ui.office.clockedIn'),
-    sessionId, origin: originOf(sessionId, info.origin), project, model: info.model, worklaneId: info.worklaneId,
+    sessionId, origin: originOf(sessionId, info.origin), project, model: info.model, projectId: info.projectId,
     preferredSpotId: CLAUDE_HOME_SPOT,
   }, env, false)
   let next = r.state
@@ -988,9 +1111,15 @@ function bossShout(state: OfficeState, claude: Agent, bubble: string): OfficeRes
  * case the session is resumed; then session_claude_leave walks it out.
  */
 function endSession(state: OfficeState, sessionId: string, reason: string | undefined, env: OfficeEnv): OfficeResult {
+  const main = findMain(state, sessionId)
+  // Persistent team members stay in the office (idle / chilling) until explicitly dismissed.
+  if (main?.memberId) {
+    const cur = applyMain(state, main.id, { mainState: 'idle', statusText: t('ui.office.turnOver') }, env)
+    return { state: cur, effects: [] }
+  }
   let cur: OfficeState = { ...state, endedSessions: { ...state.endedSessions, [sessionId]: env.now } }
   const effects: OfficeEffect[] = [{ kind: 'schedule', action: { type: 'session_claude_leave', sessionId, endedAt: env.now }, delayMs: SESSION_CLAUDE_GRACE_MS }]
-  if (findMain(cur, sessionId)) cur = applyMain(cur, mainId(sessionId), { mainState: null, statusText: reason ? t('ui.office.sessionEndedReason', { reason }) : t('ui.office.sessionEnded') }, env)
+  if (main) cur = applyMain(cur, main.id, { mainState: null, statusText: reason ? t('ui.office.sessionEndedReason', { reason }) : t('ui.office.sessionEnded') }, env)
   return { state: cur, effects }
 }
 
@@ -1169,7 +1298,7 @@ function reduceEvent(state: OfficeState, action: OfficeAction, env: OfficeEnv): 
       const raw = action.agent ?? {}
       const sessionId = raw.sessionId ?? action.sessionId
       const main = sessionId ? state.agents.find(a => a.id === mainId(sessionId)) : undefined
-      return spawnAgent(state, { ...raw, sessionId, project: raw.project ?? action.project, worklaneId: raw.worklaneId ?? main?.worklaneId }, env, !env.live)
+      return spawnAgent(state, { ...raw, sessionId, project: raw.project ?? action.project, projectId: raw.projectId ?? main?.projectId }, env, !env.live)
     }
 
     // ── Agent started working / status update ──────────────────────────────
@@ -1276,7 +1405,7 @@ function reduceEvent(state: OfficeState, action: OfficeAction, env: OfficeEnv): 
           task: e.task ?? a.task,
           sessionId: e.sessionId ?? a.sessionId,
           project: e.project ?? a.project,
-          worklaneId: e.sessionId ? action.sessions?.find(s => s.id === e.sessionId)?.worklaneId ?? a.worklaneId : a.worklaneId,
+          projectId: e.sessionId ? action.sessions?.find(s => s.id === e.sessionId)?.projectId ?? a.projectId : a.projectId,
           unread: e.unread ?? a.unread,
         }
         if (e.status && e.state === 'working') {
@@ -1313,18 +1442,18 @@ function reduceEvent(state: OfficeState, action: OfficeAction, env: OfficeEnv): 
             continue
           }
           if (s.id in cur.endedSessions) cur = { ...cur, endedSessions: without(cur.endedSessions, s.id) }
-          const r = ensureClaude(cur, s.id, { project: s.project, cwd: s.cwd, model: s.model, main: s.main, worklaneId: s.worklaneId }, env)
+          const r = ensureClaude(cur, s.id, { project: s.project, cwd: s.cwd, model: s.model, main: s.main, projectId: s.projectId }, env)
           cur = r.state
           effects.push(...r.effects)
           if (!r.created) {
             const id = mainId(s.id)
             if (s.main) cur = applyMain(cur, id, fromServerMain(s.main), env)
-          cur = { ...cur, agents: cur.agents.map(a => a.sessionId !== s.id ? a : {
+            cur = { ...cur, agents: cur.agents.map(a => a.sessionId !== s.id ? a : {
               ...a,
-              worklaneId: s.worklaneId,
+              projectId: s.projectId ?? a.projectId,
               ...(a.id === id ? { project: s.project ?? a.project, model: s.model ?? a.model } : {}),
             }) }
-            cur = assignSessionWorklane(cur, s.id, s.worklaneId, env)
+            cur = assignSessionProject(cur, s.id, s.projectId, env)
           }
         }
       }
@@ -1346,8 +1475,11 @@ function reduceEvent(state: OfficeState, action: OfficeAction, env: OfficeEnv): 
         cur = r.state
         effects.push(...r.effects)
       }
-      if (Array.isArray(action.worklanes)) {
-        cur = seatKnownWorklaneAgents(cur, new Set(action.worklanes.map(lane => lane.id)), env)
+      if (Array.isArray(action.projects)) {
+        const synced = syncProjectMembers(cur, action.projects, env)
+        cur = synced.state
+        effects.push(...synced.effects)
+        cur = seatKnownProjectAgents(cur, new Set(action.projects.map(project => project.id)), env)
       }
       return { state: cur, effects }
     }
@@ -1487,7 +1619,7 @@ function reduceEvent(state: OfficeState, action: OfficeAction, env: OfficeEnv): 
       // flips it to hooked and the server sends this again with hooked: true.
       if (action.hooked === false) return none
       const base = sid in state.endedSessions ? { ...state, endedSessions: without(state.endedSessions, sid) } : state
-      const r = ensureClaude(base, sid, { project: action.project, cwd: action.cwd, model: action.model, origin: (action as { origin?: string }).origin, main: action.main, worklaneId: action.worklaneId }, env)
+      const r = ensureClaude(base, sid, { project: action.project, cwd: action.cwd, model: action.model, origin: (action as { origin?: string }).origin, main: action.main, projectId: action.projectId }, env)
       if (r.created) return r
       // Already here (a resume, or compaction's SessionStart): refresh what the server knows
       const id = mainId(sid)
@@ -1496,17 +1628,11 @@ function reduceEvent(state: OfficeState, action: OfficeAction, env: OfficeEnv): 
       const project = action.project ?? projectFromCwd(action.cwd)
       cur = { ...cur, agents: cur.agents.map(a => a.sessionId !== sid ? a : {
         ...a,
-        worklaneId: action.worklaneId,
+        projectId: action.projectId ?? a.projectId,
         ...(a.id === id ? { project: project ?? a.project, model: action.model ?? a.model } : {}),
       }) }
-      cur = assignSessionWorklane(cur, sid, action.worklaneId || undefined, env)
+      cur = assignSessionProject(cur, sid, action.projectId || undefined, env)
       return { state: cur, effects: r.effects }
-    }
-
-    case 'session_worklane': {
-      if (!action.sessionId) return none
-      const worklaneId = action.worklaneId || undefined
-      return { state: assignSessionWorklane(state, action.sessionId, worklaneId, env), effects: [] }
     }
 
     case 'session_ended': {
@@ -1515,35 +1641,33 @@ function reduceEvent(state: OfficeState, action: OfficeAction, env: OfficeEnv): 
       return endSession(state, sid, action.reason, env)
     }
 
-    // A registry refresh may also carry a changed pane association. Update
-    // Worklane for every worker in the session, while model/project describe
-    // only its main thread.
     case 'session_registry': {
       const sid = action.sessionId
       if (!sid) return none
       const id = mainId(sid)
       const project = action.project ?? projectFromCwd(action.cwd)
       let changed = false
-      let agents = state.agents.map(a => {
+      const agents = state.agents.map(a => {
         if (a.sessionId !== sid) return a
-        const worklaneId = action.worklaneId || undefined
+        const projectId = action.projectId || a.projectId
         const mainFields = a.id === id ? { project: project ?? a.project, model: action.model ?? a.model } : null
-        if (a.worklaneId === worklaneId && (!mainFields || (mainFields.project === a.project && mainFields.model === a.model))) return a
+        if (a.projectId === projectId && (!mainFields || (mainFields.project === a.project && mainFields.model === a.model))) return a
         changed = true
-        return { ...a, worklaneId, ...(mainFields ?? {}) }
+        return { ...a, projectId, ...(mainFields ?? {}) }
       })
       if (!changed) return none
-      return { state: assignSessionWorklane({ ...state, agents }, sid, action.worklaneId || undefined, env), effects: [] }
+      return { state: assignSessionProject({ ...state, agents }, sid, action.projectId || undefined, env), effects: [] }
     }
 
     case 'session_claude_leave': {
       const sid = action.sessionId
-      // Resumed within the grace — or resumed and ended again since, so this
-      // timer belongs to an earlier end and the later end's own timer decides
       if (state.endedSessions[sid] !== action.endedAt) return none
       const cur: OfficeState = { ...state, endedSessions: without(state.endedSessions, sid) }
       const claude = findMain(cur, sid)
       if (!claude) return { state: cur, effects: [] }
+      if (claude.memberId) {
+        return { state: applyMain(cur, claude.id, { mainState: 'idle', statusText: t('ui.office.turnOver') }, env), effects: [] }
+      }
       const r = completeAgent(cur, claude.id, t('ui.office.clockedOut'), env, true)
       return { state: r.state, effects: [...r.effects, claudeMsg(cur, claude, t('ui.office.clockedOutMsg'))] }
     }
@@ -1598,17 +1722,37 @@ function reduceEvent(state: OfficeState, action: OfficeAction, env: OfficeEnv): 
     case 'boss_go':
       return sendBoss(state, action.room, env)
 
-    case 'worklane_catalog':
-      {
-        const activeIds = new Set(action.worklaneIds)
-        const rehomed = rehomeClosedWorklanes(state, activeIds, env)
-        return { state: seatKnownWorklaneAgents(rehomed.state, activeIds, env), effects: rehomed.effects }
+    case 'projects_sync':
+    case 'projects_catalog': {
+      const list = action.type === 'projects_sync' ? action.projects : (action.projects ?? [])
+      const activeIds = new Set(list.map(project => project.id))
+      const rehomed = rehomeClosedProjects(state, activeIds, env)
+      const synced = syncProjectMembers(rehomed.state, list, env)
+      return {
+        state: seatKnownProjectAgents(synced.state, activeIds, env),
+        effects: [...rehomed.effects, ...synced.effects],
       }
+    }
 
-    case 'worklanes': {
-      const activeIds = new Set((action.worklanes ?? []).map(lane => lane.id))
-      const rehomed = rehomeClosedWorklanes(state, activeIds, env)
-      return { state: seatKnownWorklaneAgents(rehomed.state, activeIds, env), effects: rehomed.effects }
+    case 'member_dismissed': {
+      const target = state.agents.find(a =>
+        (action.memberId && (a.memberId === action.memberId || a.id === `member-${action.memberId}`))
+        || (action.sessionId && a.sessionId === action.sessionId && isMainAgent(a)),
+      )
+      if (!target || target.state === 'completed') return none
+      const done = completeAgent(state, target.id, t('ui.office.clockedOut'), env, Boolean(action.resetOnly))
+      if (action.resetOnly) {
+        return {
+          state: {
+            ...done.state,
+            agents: done.state.agents.map(a => a.id === target.id
+              ? { ...a, memberId: undefined, isDefaultLead: undefined, assignedScope: undefined }
+              : a),
+          },
+          effects: done.effects,
+        }
+      }
+      return done
     }
 
 
@@ -2023,7 +2167,7 @@ export function stepOffice(state: OfficeState, dt: number, env: OfficeEnv): Step
       const room = waiter.assignedRoom ?? OFFICE_ROOM
       if (blockedRooms.has(room)) { waiting.push(waiterId); continue }
       if (meta[waiterId]?.transfer) { blockedRooms.add(room); waiting.push(waiterId); continue }
-      const spot = pickSpot(kept, waiter.role, waiter.worklaneId, env.roomCatalog)
+      const spot = pickSpot(kept, waiter.role, waiter.projectId, env.roomCatalog)
       if (!spot) { blockedRooms.add(room); waiting.push(waiterId); continue }
       const desk = { x: spot.x, y: spot.y }
       kept[idx] = {
@@ -2128,19 +2272,20 @@ export function sendBoss(state: OfficeState, room: RoomId, env: OfficeEnv): Offi
   }
 }
 
-/** Send agents whose Worklane has closed back to independent Office desks. */
-function rehomeClosedWorklanes(state: OfficeState, activeIds: ReadonlySet<string>, env: OfficeEnv): OfficeResult {
+/** Send non-member agents whose project has closed back to independent Office desks. */
+function rehomeClosedProjects(state: OfficeState, activeIds: ReadonlySet<string>, env: OfficeEnv): OfficeResult {
   let agents = state.agents
   let meta = state.meta
   let changed = false
   for (const agent of state.agents) {
-    if (!agent.worklaneId || activeIds.has(agent.worklaneId) || agent.id === BOSS_ID) continue
+    if (!agent.projectId || activeIds.has(agent.projectId) || agent.id === BOSS_ID) continue
+    if (agent.memberId) continue
     const remaining = agents.filter(other => other.id !== agent.id)
     const spot = pickSpotInRoom(remaining, agent.role, undefined, env.roomCatalog)
     if (!spot) continue
     const moving = beginTransfer({
       ...agent,
-      worklaneId: undefined,
+      projectId: undefined,
       assignedRoom: OFFICE_ROOM,
       assignedSpotId: spot.id,
       deskPosition: { x: spot.x, y: spot.y },
@@ -2189,7 +2334,7 @@ export function bossErrandGate(state: OfficeState): 'go' | 'wait' | 'fetch' {
   const boss = state.agents.find(a => a.id === BOSS_ID)
   if (!boss) return 'fetch'
   const m = state.meta[BOSS_ID]
-  const officeLayout = (room: RoomId) => room === OFFICE_ROOM || room.startsWith('worklane:')
+  const officeLayout = (room: RoomId) => room === OFFICE_ROOM || room.startsWith('project:')
   if (m?.transfer) return officeLayout(m.transfer.to) ? 'wait' : 'fetch'
   return officeLayout(roomOf(boss)) && roomOf(boss) === boss.assignedRoom && !m?.sentTo ? 'go' : 'fetch'
 }

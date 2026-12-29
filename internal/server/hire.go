@@ -2,115 +2,123 @@ package server
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 
-	"github.com/alexpalyan/agent-office/internal/agentbin"
 	"github.com/alexpalyan/agent-office/internal/hire"
+	"github.com/alexpalyan/agent-office/internal/state"
 )
 
-type HireService interface {
-	Options(context.Context) hire.Options
-	Start(context.Context, hire.Request) (hire.Started, error)
-}
-
-type WorklaneHireOptions interface {
-	OptionsFor(context.Context, string) hire.Options
-}
-
-type HireDismisser interface {
-	HiredSessions() map[string]bool
-	IsOfficeHiredSession(string) bool
-	DismissSession(context.Context, string) error
-}
-
 func (s *Server) handleGetHireOptions(w http.ResponseWriter, r *http.Request, _ []byte) {
-	if s.hire == nil {
-		writeJSON(w, http.StatusOK, hire.Options{Reason: "hire-unavailable"})
-		return
+	var opts hire.Options
+	if s.hire != nil {
+		opts = s.hire.Options()
+	} else {
+		opts = hire.Options{
+			DefaultAgent: state.DefaultTeamAgent,
+			DefaultModel: state.DefaultTeamModel,
+			Roles:        hire.BuiltInRoles(),
+			Reason:       "hire-unavailable",
+		}
 	}
-	if targeted, ok := s.hire.(WorklaneHireOptions); ok {
-		writeJSON(w, http.StatusOK, targeted.OptionsFor(r.Context(), r.URL.Query().Get("worklaneId")))
-		return
+	projectID := r.URL.Query().Get("projectId")
+	resp := map[string]any{
+		"available":        opts.Available,
+		"modelsRefreshing": opts.ModelsRefreshing,
+		"reason":           opts.Reason,
+		"defaultAgent":     opts.DefaultAgent,
+		"defaultModel":     opts.DefaultModel,
+		"agents":           opts.Agents,
+		"roles":            opts.Roles,
 	}
-	writeJSON(w, http.StatusOK, s.hire.Options(r.Context()))
+	if projectID != "" && s.office != nil {
+		if proj, ok := s.office.GetProject(projectID); ok {
+			var occupied []string
+			for _, m := range proj.Members {
+				if m.Role == "developer" {
+					if m.HiredBy == "chat" && m.AssignedScope == "" {
+						continue
+					}
+					if m.AssignedScope == "" {
+						occupied = append(occupied, "<project root>")
+					} else {
+						occupied = append(occupied, m.AssignedScope)
+					}
+				}
+			}
+			resp["projectId"] = proj.ID
+			resp["projectName"] = proj.Name
+			resp["cwd"] = proj.CWD
+			resp["defaultAgent"] = proj.DefaultAgent
+			resp["defaultModel"] = proj.DefaultModel
+			resp["occupiedDeveloperScopes"] = occupied
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) handlePostHire(w http.ResponseWriter, r *http.Request, body []byte) {
-	var request hire.Request
-	if !decodeStrictJSON(body, &request) || request.Agent == "" || request.Model == "" || request.Role == "" || request.WorklaneID == "" {
+func (s *Server) handlePostHire(w http.ResponseWriter, _ *http.Request, body []byte) {
+	var req struct {
+		ProjectID string `json:"projectId"`
+		Role      string `json:"role"`
+		Name      string `json:"name"`
+		Agent     string `json:"agent"`
+		Model     string `json:"model"`
+		Scope     string `json:"scope"`
+		Task      string `json:"task"`
+	}
+	if !decodeStrictJSON(body, &req) || req.ProjectID == "" || req.Role == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"reason": "bad-request"})
 		return
 	}
-	if s.hire == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"reason": "hire-unavailable"})
-		return
-	}
-	if request.WorklaneID != "" && s.worklanes != nil && !s.worklanes.Has(request.WorklaneID) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"reason": "worklane-closed"})
-		return
-	}
-	started, err := s.hire.Start(r.Context(), request)
-	if err != nil {
-		status := http.StatusBadRequest
-		payload := map[string]string{"reason": err.Error()}
-		if errors.Is(err, agentbin.ErrInvalid) {
-			status = http.StatusConflict
-			payload["reason"] = "invalid-agent-bin"
-			payload["detail"] = err.Error()
-		}
-		switch err.Error() {
-		case "agent-unavailable", "office-unavailable", "no-focused-worklane", "ambiguous-focused-worklane":
-			status = http.StatusConflict
-		case "worklane-closed", "ambiguous-worklane":
-			status = http.StatusBadRequest
-		case "split-failed", "launch-failed", "server-unavailable":
-			status = http.StatusBadGateway
-		case "launch-timeout":
-			status = http.StatusGatewayTimeout
-		}
-		writeJSON(w, status, payload)
-		return
-	}
-	writeJSON(w, http.StatusOK, started)
+	forward, _ := json.Marshal(map[string]any{
+		"role":    req.Role,
+		"name":    req.Name,
+		"agent":   req.Agent,
+		"model":   req.Model,
+		"scope":   req.Scope,
+		"task":    req.Task,
+		"hiredBy": "user",
+	})
+	s.hireProjectMember(w, req.ProjectID, forward)
 }
 
-func (s *Server) handlePostHireDismiss(w http.ResponseWriter, r *http.Request, body []byte) {
-	var request struct {
+func (s *Server) handlePostHireDismiss(w http.ResponseWriter, _ *http.Request, body []byte) {
+	var req struct {
+		ProjectID string `json:"projectId"`
+		MemberID  string `json:"memberId"`
 		SessionID string `json:"sessionId"`
 	}
-	if !decodeStrictJSON(body, &request) || request.SessionID == "" {
+	if !decodeStrictJSON(body, &req) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"reason": "bad-request"})
 		return
 	}
-	var sessionFound bool
-	for _, session := range s.office.SessionsList(false) {
-		if session.ID == request.SessionID && session.State == "active" {
-			sessionFound = true
-			break
+	projectID, memberID := req.ProjectID, req.MemberID
+	if (projectID == "" || memberID == "") && req.SessionID != "" {
+		for _, proj := range s.office.ProjectsSnapshot() {
+			for _, m := range proj.Members {
+				if m.SessionID == req.SessionID {
+					projectID, memberID = proj.ID, m.ID
+					break
+				}
+			}
 		}
 	}
-	if !sessionFound {
-		writeJSON(w, http.StatusNotFound, map[string]string{"reason": "unknown-session"})
+	if projectID == "" || memberID == "" {
+		writeJSON(w, http.StatusNotFound, map[string]string{"reason": "unknown-member"})
 		return
 	}
-	dismisser, ok := s.hire.(HireDismisser)
-	if !ok || !dismisser.IsOfficeHiredSession(request.SessionID) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"reason": "not-office-hired"})
+	if s.team != nil {
+		s.team.Cancel(memberID)
+	}
+	_, resetOnly, err := s.office.DismissMember(projectID, memberID)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"reason": err.Error()})
 		return
 	}
-	if err := dismisser.DismissSession(r.Context(), request.SessionID); err != nil {
-		status := http.StatusBadGateway
-		if err.Error() == "agent-busy" {
-			status = http.StatusConflict
-		}
-		writeJSON(w, status, map[string]string{"reason": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "resetOnly": resetOnly})
 }
 
 func decodeStrictJSON(data []byte, destination any) bool {

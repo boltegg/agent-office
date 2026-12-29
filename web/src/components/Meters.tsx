@@ -25,6 +25,7 @@ import {
   formatDuration, formatClockTime, electricityLevel, electricityPeriod,
   sessionLabel, modelLabel, CLUTTER_THRESHOLD, type SessionStatus,
   isEstimated, estimateMarker, formatMemory, estimateTip, needsStatusLineTip, STATUS_LINE_INSTALL,
+  shouldShowCliHint, cliHintTip,
   usagePaceTone, FIVE_HOUR_WINDOW_SECONDS, SEVEN_DAY_WINDOW_SECONDS, usageRemaining, formatUsageCountdown, usageLimitUpdatedLabel, groupUsageLimits, shouldShowUsageLimit, usageLimitLabel, readSessionsExpanded, writeSessionsExpanded, type UsageLimit,
 } from '../meters'
 import { currentLanguage, t, useT } from '../i18n'
@@ -58,11 +59,12 @@ function payrollTip(sessions: SessionStatus[], costToday: number, dollarsPerMin:
 function electricityTip(sessions: SessionStatus[], tokensPerMin: number): string[] {
   return [
     t('ui.meters.tip.electricityHead', { tokens: formatTokensExact(tokensPerMin) }),
-    ...sessions.slice(0, MAX_ROWS).map(s => isEstimated(s)
-      ? t('ui.meters.tip.needsLine', { session: sessionLabel(s), command: STATUS_LINE_INSTALL })
-      : t('ui.meters.tip.electricityRow', { session: sessionLabel(s), rate: formatTokensExact(s.burn.tokensPerMin), input: formatTokensExact(s.context.input), output: formatTokensExact(s.context.output) }) +
-      (s.agents?.length ? t('ui.meters.tip.subagents', { count: s.agents.length, tokens: formatTokensExact(s.agents.reduce((n, a) => n + a.tokens, 0)) }) : ''),
-    ),
+    ...sessions.slice(0, MAX_ROWS).map(s => {
+      const est = isEstimated(s) ? t('ui.meters.estimate.estSuffix') : ''
+      return t('ui.meters.tip.electricityRow', { session: sessionLabel(s), rate: formatTokensExact(s.burn.tokensPerMin), input: formatTokensExact(s.context.input), output: formatTokensExact(s.context.output) }) +
+        (s.agents?.length ? t('ui.meters.tip.subagents', { count: s.agents.length, tokens: formatTokensExact(s.agents.reduce((n, a) => n + a.tokens, 0)) }) : '') +
+        est
+    }),
   ]
 }
 
@@ -188,7 +190,7 @@ const Meters: React.FC<MetersProps> = ({ onNotice }) => {
         {needsStatusLine ? (
           <div className="meter meter-payroll meter-needs" data-testid="meter-payroll" {...hover(needsStatusLineTip('PAYROLL', estimated))}>
             <div className="meter-label">{tr('ui.meters.payroll')}</div>
-            <div className="meter-needs-text">{tr('ui.meters.needsStatusLine')}</div>
+            <div className="meter-needs-text">{tr('ui.meters.needsCli')}</div>
           </div>
         ) : (
           <div className="meter meter-payroll" data-testid="meter-payroll" {...hover(payrollTip(sessions, costToday, dollarsPerMin))}>
@@ -198,23 +200,19 @@ const Meters: React.FC<MetersProps> = ({ onNotice }) => {
           </div>
         )}
 
-        {needsStatusLine ? (
-          <div className="meter meter-electricity meter-needs" data-testid="meter-electricity" {...hover(needsStatusLineTip('ELECTRICITY', estimated))}>
-            <div className="meter-label">{tr('ui.meters.electricity')}</div>
-            <div className="meter-needs-text">{tr('ui.meters.needsStatusLine')}</div>
+        <div className="meter meter-electricity" data-testid="meter-electricity" data-source={needsStatusLine ? 'transcript' : 'statusline'} {...hover(electricityTip(sessions, tokensPerMin))}>
+          <div className="meter-label">{tr('ui.meters.electricity')}</div>
+          <div className="meter-value">
+            {formatTokens(tokensPerMin)}<span className="meter-unit">{tr('ui.meters.tokPerMin')}</span>
+            {needsStatusLine && <span className="meter-est" data-testid="meter-electricity-est">{tr('ui.meters.estimateMarker')}</span>}
           </div>
-        ) : (
-          <div className="meter meter-electricity" data-testid="meter-electricity" {...hover(electricityTip(sessions, tokensPerMin))}>
-            <div className="meter-label">{tr('ui.meters.electricity')}</div>
-            <div className="meter-value">{formatTokens(tokensPerMin)}<span className="meter-unit">{tr('ui.meters.tokPerMin')}</span></div>
-            <div
-              className={`meter-gauge${tokensPerMin > 0 ? ' live' : ''}`}
-              style={{ ['--meter-flow' as string]: `${electricityPeriod(tokensPerMin)}s` } as React.CSSProperties}
-            >
-              <div className="meter-gauge-fill" style={{ width: `${Math.max(level, tokensPerMin > 0 ? 6 : 0)}%` }} />
-            </div>
+          <div
+            className={`meter-gauge${tokensPerMin > 0 ? ' live' : ''}`}
+            style={{ ['--meter-flow' as string]: `${electricityPeriod(tokensPerMin)}s` } as React.CSSProperties}
+          >
+            <div className="meter-gauge-fill" style={{ width: `${Math.max(level, tokensPerMin > 0 ? 6 : 0)}%` }} />
           </div>
-        )}
+        </div>
 
         <div className={`meter meter-memory tone-${memoryTone}`} data-testid="meter-memory" data-source={fullest.source} {...hover(memoryTip(fullest))}>
           <div className="meter-label">{tr('ui.meters.memory')}</div>
@@ -228,6 +226,12 @@ const Meters: React.FC<MetersProps> = ({ onNotice }) => {
       </div>
 
       <UsageRows rows={usageRows} hover={hover} />
+
+      {shouldShowCliHint(sessions, usageRows) && (
+        <div className="meters-cli-hint" data-testid="meters-cli-hint" {...hover(cliHintTip())}>
+          {tr('ui.meters.cliHint')}
+        </div>
+      )}
 
       {multi && (
         <>

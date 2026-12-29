@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/alexpalyan/agent-office/internal/statedb"
+	"github.com/alexpalyan/agent-office/internal/transcript"
 )
 
 const (
@@ -54,6 +55,14 @@ type StatusBurn struct {
 	TokensPerMin  int64   `json:"tokensPerMin"`
 }
 
+// MemoryEstimate describes a locally estimated memory reading from a transcript.
+type MemoryEstimate struct {
+	Tokens      *int64 `json:"tokens"`
+	Basis       string `json:"basis"`
+	Approximate bool   `json:"approximate"`
+	Compacted   bool   `json:"compacted,omitempty"`
+}
+
 // SessionStatus is the public status record for one session.
 type SessionStatus struct {
 	SessionID     string            `json:"sessionId"`
@@ -61,6 +70,7 @@ type SessionStatus struct {
 	Model         string            `json:"model,omitempty"`
 	ModelID       string            `json:"modelId,omitempty"`
 	Source        string            `json:"source,omitempty"`
+	Estimate      *MemoryEstimate   `json:"estimate,omitempty"`
 	Cost          float64           `json:"cost"`
 	DurationMs    float64           `json:"durationMs"`
 	APIDurationMs float64           `json:"apiDurationMs"`
@@ -109,10 +119,18 @@ type statusPoint struct {
 }
 
 type statusEntry struct {
-	record  SessionStatus
-	history []statusPoint
-	carried float64
-	day     string
+	record            SessionStatus
+	history           []statusPoint
+	transcriptSamples []statusPoint
+	carried           float64
+	day               string
+}
+
+func (e *statusEntry) burnAt(nowMs int64) StatusBurn {
+	if e.record.Source == "transcript" {
+		return computeTranscriptBurn(e.transcriptSamples, nowMs)
+	}
+	return computeBurn(e.history, nowMs)
 }
 
 // StatusStore tracks live cost, context, and burn-rate metrics per session.
@@ -251,6 +269,11 @@ func (s *StatusStore) IngestChecked(body map[string]any) (map[string]any, error)
 	}
 
 	if typ == "session_status" {
+		if entry.record.Source == "transcript" {
+			entry.record.Estimate = nil
+			entry.transcriptSamples = nil
+			entry.history = nil
+		}
 		entry.record.Source = "statusline"
 		if v := clampStr(body["project"], 200); v != "" {
 			entry.record.Project = v
@@ -358,6 +381,136 @@ func (s *StatusStore) IngestChecked(body map[string]any) (map[string]any, error)
 		event["usageLimit"] = usageLimit
 	}
 	return event, nil
+}
+
+// HasStatusLine reports whether sessionID already has authoritative CLI status-line data.
+func (s *StatusStore) HasStatusLine(sessionID string) bool {
+	if s == nil || sessionID == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.entries[sessionID]
+	return e != nil && e.record.Source == "statusline"
+}
+
+// IngestTranscriptEstimate stores locally parsed transcript metrics as a fallback
+// source. Authoritative CLI statusline records always win and are never overwritten.
+func (s *StatusStore) IngestTranscriptEstimate(sessionID, project string, est transcript.MeterEstimate, compacted bool) map[string]any {
+	if s == nil || sessionID == "" {
+		return nil
+	}
+	now := s.now()
+	nowMs := now.UnixMilli()
+	today := LocalDate(now)
+
+	s.mu.Lock()
+	if s.retiredDay != today {
+		s.retiredDay = today
+		s.retired = make(map[string]float64)
+	}
+	entry := s.entries[sessionID]
+	if entry != nil && entry.record.Source == "statusline" {
+		s.mu.Unlock()
+		return nil
+	}
+	if entry == nil {
+		carried := s.retired[sessionID]
+		delete(s.retired, sessionID)
+		entry = &statusEntry{
+			record:  SessionStatus{SessionID: sessionID},
+			carried: carried,
+			day:     today,
+		}
+		s.entries[sessionID] = entry
+	}
+	if entry.day != today {
+		entry.day = today
+		entry.carried = 0
+	}
+
+	cutoff := nowMs - StatusBurnWindow.Milliseconds()
+	var samples []statusPoint
+	for _, sp := range est.RecentSamples {
+		if sp.AtMs >= cutoff && sp.AtMs <= nowMs && sp.Tokens > 0 {
+			samples = append(samples, statusPoint{t: sp.AtMs, tokens: float64(sp.Tokens)})
+		}
+	}
+	newBurn := computeTranscriptBurn(samples, nowMs)
+
+	ctx := &StatusContext{
+		Size:   float64(est.WindowSize),
+		Input:  float64(est.LastInput),
+		Output: float64(est.LastOutput),
+	}
+	newEstimate := &MemoryEstimate{
+		Basis:       est.Basis,
+		Approximate: est.Approximate,
+		Compacted:   compacted,
+	}
+	if compacted {
+		ctx.Used = 0
+		ctx.Input = 0
+		ctx.Output = 0
+	} else {
+		if est.WindowSize > 0 {
+			used := (float64(est.ContextTokens) / float64(est.WindowSize)) * 100
+			if used > 100 {
+				used = 100
+			}
+			ctx.Used = math.Round(used*10) / 10
+		}
+		tok := est.ContextTokens
+		newEstimate.Tokens = &tok
+	}
+
+	nextModel := clampStr(est.Model, 200)
+	if nextModel == "" {
+		nextModel = entry.record.Model
+	}
+	nextProject := clampStr(project, 200)
+	if nextProject == "" {
+		nextProject = entry.record.Project
+	}
+
+	prev := entry.record
+	unchanged := prev.Source == "transcript" &&
+		prev.Model == nextModel &&
+		prev.Project == nextProject &&
+		prev.Context != nil &&
+		prev.Context.Used == ctx.Used &&
+		prev.Context.Size == ctx.Size &&
+		prev.Context.Input == ctx.Input &&
+		prev.Context.Output == ctx.Output &&
+		prev.Burn.TokensPerMin == newBurn.TokensPerMin &&
+		prev.Estimate != nil &&
+		prev.Estimate.Compacted == newEstimate.Compacted
+	if unchanged {
+		s.mu.Unlock()
+		return nil
+	}
+
+	entry.record.Source = "transcript"
+	entry.record.Project = nextProject
+	entry.record.Model = nextModel
+	entry.record.ModelID = nextModel
+	entry.record.Context = ctx
+	entry.record.Estimate = newEstimate
+	entry.record.Burn = newBurn
+	entry.record.UpdatedAt = nowMs
+	entry.transcriptSamples = samples
+
+	recCopy := entry.record
+	totals := s.totalsLocked(today, nowMs)
+	s.mu.Unlock()
+
+	return map[string]any{
+		"type":      "session_status",
+		"sessionId": sessionID,
+		"session":   recCopy,
+		"totals":    totals,
+		"timestamp": nowMs,
+	}
 }
 
 func (s *StatusStore) ingestUsage(body map[string]any, nowMs int64) (map[string]any, error) {
@@ -470,7 +623,7 @@ func (s *StatusStore) Summary() StatusSummary {
 
 	sessions := make([]SessionStatus, 0, len(s.entries))
 	for _, e := range s.entries {
-		e.record.Burn = computeBurn(e.history, nowMs)
+		e.record.Burn = e.burnAt(nowMs)
 		sessions = append(sessions, e.record)
 	}
 	usage := make([]UsageLimit, 0, len(s.usageLimits))
@@ -587,7 +740,7 @@ func (s *StatusStore) totalsLocked(today string, nowMs int64) StatusTotals {
 		if e.day == today {
 			costToday += math.Max(e.record.Cost, e.carried)
 		}
-		b := computeBurn(e.history, nowMs)
+		b := e.burnAt(nowMs)
 		dpm += b.DollarsPerMin
 		tpm += b.TokensPerMin
 	}
@@ -627,6 +780,32 @@ func computeBurn(history []statusPoint, nowMs int64) StatusBurn {
 	return StatusBurn{
 		DollarsPerMin: math.Round(dollars*1e6) / 1e6,
 		TokensPerMin:  int64(math.Round(tokens / spanMin)),
+	}
+}
+
+func computeTranscriptBurn(samples []statusPoint, nowMs int64) StatusBurn {
+	cutoff := nowMs - StatusBurnWindow.Milliseconds()
+	var win []statusPoint
+	var total float64
+	for _, p := range samples {
+		if p.t >= cutoff && p.t <= nowMs && p.tokens > 0 {
+			win = append(win, p)
+			total += p.tokens
+		}
+	}
+	if len(win) == 0 {
+		return StatusBurn{}
+	}
+	spanMs := nowMs - win[0].t
+	if spanMs < StatusMinBurnSpan.Milliseconds() {
+		spanMs = StatusMinBurnSpan.Milliseconds()
+	}
+	if spanMs > StatusBurnWindow.Milliseconds() {
+		spanMs = StatusBurnWindow.Milliseconds()
+	}
+	spanMin := float64(spanMs) / 60_000.0
+	return StatusBurn{
+		TokensPerMin: int64(math.Round(total / spanMin)),
 	}
 }
 

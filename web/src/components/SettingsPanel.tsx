@@ -51,6 +51,12 @@ interface SettingsPanelProps {
   /** Show normal ⚡ / 🔌 tool-call lines in chat (defaults to off) */
   showToolCalls: boolean
   onShowToolCallsChange: (on: boolean) => void
+  /** Enable incident mode ("Prod Is Down") alerts, alarm siren, and forced night (defaults to off) */
+  incidentsEnabled: boolean
+  onIncidentsChange: (on: boolean) => void
+  /** Enable periodic random office events (fire drills, flickers, printer jams, fake chatter) (defaults to off) */
+  randomEventsEnabled: boolean
+  onRandomEventsChange: (on: boolean) => void
   /** No office token: the server settings are shown but cannot be changed */
   readOnly: boolean
   /** ?sim / ?video: there is no server to change */
@@ -183,7 +189,7 @@ function lookNow(): { text: string; undrawn: boolean } {
 }
 
 const SettingsPanel: React.FC<SettingsPanelProps> = ({
-  onClose, anchor, dayNightMode, onDayNightMode, volume, muted, onVolumeChange, onToggleMute, ambience, onAmbienceChange, showToolCalls, onShowToolCallsChange, readOnly, simMode,
+  onClose, anchor, dayNightMode, onDayNightMode, volume, muted, onVolumeChange, onToggleMute, ambience, onAmbienceChange, showToolCalls, onShowToolCallsChange, incidentsEnabled, onIncidentsChange, randomEventsEnabled, onRandomEventsChange, readOnly, simMode,
 }) => {
   const server = useServerSettings()
   const tr = useT()
@@ -305,6 +311,16 @@ const SettingsPanel: React.FC<SettingsPanelProps> = ({
         <div className="sp-row">
           <span className="sp-label" title={tr('ui.settings.browser.chatToolCallsTitle')}>{tr('ui.settings.browser.chatToolCalls')}</span>
           <Switch label={tr('ui.settings.browser.chatToolCalls')} on={showToolCalls} onChange={onShowToolCallsChange} testId="sp-chat-tools" />
+        </div>
+
+        <div className="sp-row">
+          <span className="sp-label" title={tr('ui.settings.browser.incidentsTitle')}>{tr('ui.settings.browser.incidents')}</span>
+          <Switch label={tr('ui.settings.browser.incidents')} on={incidentsEnabled} onChange={onIncidentsChange} testId="sp-incidents" />
+        </div>
+
+        <div className="sp-row">
+          <span className="sp-label" title={tr('ui.settings.browser.randomEventsTitle')}>{tr('ui.settings.browser.randomEvents')}</span>
+          <Switch label={tr('ui.settings.browser.randomEvents')} on={randomEventsEnabled} onChange={onRandomEventsChange} testId="sp-random-events" />
         </div>
       </section>
 

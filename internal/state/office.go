@@ -16,6 +16,7 @@ import (
 	"github.com/alexpalyan/agent-office/internal/chat"
 	"github.com/alexpalyan/agent-office/internal/i18n"
 	"github.com/alexpalyan/agent-office/internal/perms"
+	"github.com/alexpalyan/agent-office/internal/statedb"
 	"github.com/alexpalyan/agent-office/internal/transcript"
 )
 
@@ -69,22 +70,8 @@ type NeedsYou struct {
 	Message          string      `json:"message,omitempty"`
 	NotificationType string      `json:"notificationType,omitempty"`
 	AgentID          string      `json:"agentId,omitempty"`
-	CallKey          string      `json:"callKey,omitempty"`
-	Since            int64       `json:"since"`
-	ScreenMenu       *ScreenMenu `json:"screenMenu,omitempty"`
-}
-
-type ScreenMenu struct {
-	Kind     string             `json:"kind"`
-	Question string             `json:"question"`
-	Options  []ScreenMenuOption `json:"options"`
-}
-type ScreenMenuOption struct {
-	Key      string `json:"key"`
-	Label    string `json:"label"`
-	Shortcut string `json:"shortcut,omitempty"`
-	Safe     bool   `json:"safe"`
-	Selected bool   `json:"selected,omitempty"`
+	CallKey          string `json:"callKey,omitempty"`
+	Since            int64  `json:"since"`
 }
 
 // SessionError describes an API/turn error on a session.
@@ -113,7 +100,8 @@ type SessionMain struct {
 // Session represents one AI CLI session in the office.
 type Session struct {
 	ID                       string         `json:"id"`
-	WorklaneID               string         `json:"worklaneId,omitempty"`
+	ProjectID                string         `json:"projectId,omitempty"`
+	MemberID                 string         `json:"memberId,omitempty"`
 	Hooked                   bool           `json:"hooked"`
 	Project                  string         `json:"project,omitempty"`
 	CWD                      string         `json:"cwd,omitempty"`
@@ -123,8 +111,6 @@ type Session struct {
 	Title                    string         `json:"title,omitempty"`
 	Client                   string         `json:"client,omitempty"`
 	Origin                   string         `json:"origin,omitempty"`
-	Controllable             bool           `json:"controllable,omitempty"`
-	OfficeHired              bool           `json:"officeHired,omitempty"`
 	Stoppable                bool           `json:"stoppable"`
 	ModControlUntil          int64          `json:"-"`
 	TranscriptPath           string         `json:"transcriptPath,omitempty"`
@@ -141,6 +127,7 @@ type Session struct {
 	HookPIDStartMs           int64          `json:"-"`
 	transcriptModelCheckedAt int64          `json:"-"`
 	transcriptStats          *transcript.ClaudeStatsCache
+	meterCache               *transcript.MeterStatsCache
 }
 
 // Agent represents a spawned subagent or MCP transient in the office.
@@ -195,12 +182,14 @@ type agyOpenStep struct {
 // Office coordinates sessions, agents, signals, status, recap, and broadcasts.
 type Office struct {
 	mu                   sync.Mutex
+	projectSyncMu        sync.Mutex
 	homeDir              string
 	transcriptRoots      []string
 	sessions             map[string]*Session
 	agents               map[string]*Agent
 	subagentMap          map[string]string // subagentId -> officeAgentId
 	agyOpenSteps         map[string]agyOpenStep
+	agyTurnPrompts       map[string]string
 	activity             map[string][]ActivityEntry
 	toolCounts           map[string]map[string]int
 	agentSeq             int64
@@ -217,10 +206,12 @@ type Office struct {
 	Transcript           transcript.Source
 	RemoteTranscript     func(origin, sessionID, client string) []transcript.Entry
 	RemoteAsyncQuestions func(origin, sessionID, client, transcriptPath string, sinceAtMs int64) []transcript.AsyncQuestion
-	WorklaneFor          func(sessionID string) string
+	stateDB              *statedb.DB
+	projects             []ProjectInfo
+	projectByID          map[string]ProjectInfo
+	projectByCWD         map[string]string
+	memberBySession      map[string]TeamMemberInfo
 	companionBoards      map[string]TaskBoard
-	localControllable    map[string]bool
-	remoteControllable   map[string]map[string]bool
 	Perms                *perms.Store
 	Notifier             *perms.Notifier
 	ChatDB               *chat.DB
@@ -240,9 +231,10 @@ func NewOffice(
 	o := &Office{
 		sessions:     make(map[string]*Session),
 		agents:       make(map[string]*Agent),
-		subagentMap:  make(map[string]string),
-		agyOpenSteps: make(map[string]agyOpenStep),
-		activity:     make(map[string][]ActivityEntry),
+		subagentMap:    make(map[string]string),
+		agyOpenSteps:   make(map[string]agyOpenStep),
+		agyTurnPrompts: make(map[string]string),
+		activity:       make(map[string][]ActivityEntry),
 		toolCounts:   make(map[string]map[string]int),
 		staleAfter:   time.Duration(staleMinutes) * time.Minute,
 		settings: Settings{
@@ -255,9 +247,10 @@ func NewOffice(
 		Signals:            NewSignalStore(),
 		Recap:              recap,
 		Transcript:         transcript.LocalSource{},
-		companionBoards:    make(map[string]TaskBoard),
-		localControllable:  make(map[string]bool),
-		remoteControllable: make(map[string]map[string]bool),
+		companionBoards: make(map[string]TaskBoard),
+		projectByID:     make(map[string]ProjectInfo),
+		projectByCWD:    make(map[string]string),
+		memberBySession: make(map[string]TeamMemberInfo),
 		Perms:              perms.NewStore(broadcast),
 	}
 	o.Status = NewStatusStore(func(sessionID string, cost float64) {
@@ -355,7 +348,6 @@ func (o *Office) IngestEvent(body map[string]any) (map[string]any, string) {
 				s.EndedAt = 0
 				s.Reason = ""
 				s.Hooked = true
-				s.WorklaneID = o.worklaneForSessionLocked(sid, body)
 				if src := clampStr(body["source"], 40); src != "" {
 					s.Source = src
 				}
@@ -376,21 +368,32 @@ func (o *Office) IngestEvent(body map[string]any) (map[string]any, string) {
 	case "session_ended":
 		if sid != "" {
 			delete(o.agyOpenSteps, sid)
+			delete(o.agyTurnPrompts, sid)
 		}
 		if sess != nil {
 			reason := clampStr(body["reason"], 40)
 			if reason == "" {
 				reason = "other"
 			}
-			o.endSessionLocked(sess, reason, nowMs)
-			releaseReason = "session ended"
-			if o.PromptQueue != nil {
-				droppedCount, queueErr = o.PromptQueue.Drop(sess.ID)
-				if droppedCount > 0 {
-					droppedName = o.mentionNameForSession(sess)
+			// Persistent person rule: closing a chat/terminal does NOT remove the
+			// person from the project room; they go idle and chill until dismissed.
+			if o.isPersistentMemberSessionLocked(sess.ID) && reason != "dismissed" {
+				sess.Main.State = "idle"
+				sess.Main.NeedsYou = nil
+				sess.Main.UpdatedAt = nowMs
+				releaseReason = "turn ended"
+				outEvent = o.mainEventLocked(sess, "session closed (idle)", nowMs)
+			} else {
+				o.endSessionLocked(sess, reason, nowMs)
+				releaseReason = "session ended"
+				if o.PromptQueue != nil {
+					droppedCount, queueErr = o.PromptQueue.Drop(sess.ID)
+					if droppedCount > 0 {
+						droppedName = o.mentionNameForSession(sess)
+					}
 				}
+				outEvent = o.sessionEventLocked(sess, "session_ended", nowMs)
 			}
-			outEvent = o.sessionEventLocked(sess, "session_ended", nowMs)
 		} else if sid != "" {
 			outEvent = map[string]any{
 				"type":      "session_ended",
@@ -402,7 +405,17 @@ func (o *Office) IngestEvent(body map[string]any) (map[string]any, string) {
 
 	case "session_prompt":
 		if sess != nil {
-			text := o.trimPromptText(clampStr(body["text"], MaxTextLen))
+			rawText := clampStr(body["text"], MaxTextLen)
+			if sess.Client == "antigravity" && rawText != "" && body["isWakeup"] != true {
+				if prev, ok := o.agyTurnPrompts[sess.ID]; ok && prev == rawText {
+					break
+				}
+				if o.agyTurnPrompts == nil {
+					o.agyTurnPrompts = make(map[string]string)
+				}
+				o.agyTurnPrompts[sess.ID] = rawText
+			}
+			text := o.trimPromptText(rawText)
 			sess.Main.State = "working"
 			if text != "" {
 				sess.Main.LastPrompt = text
@@ -448,6 +461,7 @@ func (o *Office) IngestEvent(body map[string]any) (map[string]any, string) {
 	case "session_turn_end":
 		if sess != nil {
 			delete(o.agyOpenSteps, sess.ID)
+			delete(o.agyTurnPrompts, sess.ID)
 			text := o.trimPromptText(clampStr(body["text"], MaxTextLen))
 			sess.Main.State = "idle"
 			if text != "" {
@@ -502,6 +516,7 @@ func (o *Office) IngestEvent(body map[string]any) (map[string]any, string) {
 	case "session_error":
 		if sess != nil {
 			delete(o.agyOpenSteps, sess.ID)
+			delete(o.agyTurnPrompts, sess.ID)
 			errKind := clampStr(body["error"], 120)
 			detail := clampStr(body["detail"], 400)
 			sess.Main.Error = &SessionError{Error: errKind, Detail: detail, At: nowMs}
@@ -852,11 +867,68 @@ func (o *Office) IngestEvent(body map[string]any) (map[string]any, string) {
 	if sigAgentID != "" && o.agents[sigAgentID] != nil {
 		sigAgentName = o.agents[sigAgentID].Name
 	}
+	var (
+		meterSID       string
+		meterProject   string
+		meterClient    string
+		meterPath      string
+		meterRoots     []string
+		meterCache     *transcript.MeterStatsCache
+		meterCompacted bool
+	)
+	if sess != nil && sess.Origin == "" && o.Status != nil && sess.TranscriptPath != "" {
+		switch typ {
+		case "session_started", "session_prompt", "agent_working", "session_tool_done", "session_turn_end", "session_compact":
+			if sess.meterCache == nil {
+				sess.meterCache = &transcript.MeterStatsCache{}
+			}
+			meterSID = sess.ID
+			meterProject = sess.Project
+			meterClient = sess.Client
+			meterPath = sess.TranscriptPath
+			meterRoots = o.transcriptRoots
+			meterCache = sess.meterCache
+			meterCompacted = typ == "session_compact" && clampStr(body["phase"], 16) == "post"
+		}
+	}
+	var (
+		syncProjSID    string
+		syncProjCWD    string
+		syncProjClient string
+		syncProjModel  string
+	)
+	if sess != nil && sess.Origin == "" && sess.CWD != "" && typ != "session_ended" {
+		syncProjSID = sess.ID
+		syncProjCWD = sess.CWD
+		syncProjClient = sess.Client
+		syncProjModel = sess.Model
+	}
 	bcast := o.broadcast
 	o.mu.Unlock()
 
+	if syncProjSID != "" {
+		o.syncSessionProject(syncProjSID, syncProjCWD, syncProjClient, syncProjModel)
+		if outEvent != nil {
+			o.mu.Lock()
+			if s := o.sessions[syncProjSID]; s != nil && s.ProjectID != "" {
+				if outEvent["sessionId"] == syncProjSID {
+					outEvent["projectId"] = s.ProjectID
+					outEvent["memberId"] = s.MemberID
+				}
+			}
+			o.mu.Unlock()
+		}
+	}
 	if outEvent != nil && bcast != nil {
 		bcast(outEvent)
+	}
+	if meterSID != "" && !o.Status.HasStatusLine(meterSID) {
+		est, ok := meterCache.Read(meterPath, meterRoots, meterClient)
+		if ok || meterCompacted {
+			if statusEv := o.Status.IngestTranscriptEstimate(meterSID, meterProject, est, meterCompacted); statusEv != nil && bcast != nil {
+				bcast(statusEv)
+			}
+		}
 	}
 
 	if o.Perms != nil && sid != "" {
@@ -969,8 +1041,8 @@ func (o *Office) SessionsList(withText bool) []Session {
 	return o.SessionsListFor(withText, withText)
 }
 
-// SessionsListFor controls prompt text and office-hire metadata independently.
-func (o *Office) SessionsListFor(withText, includeHireMetadata bool) []Session {
+// SessionsListFor returns office sessions with optional prompt text redaction.
+func (o *Office) SessionsListFor(withText, _ bool) []Session {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.recomputeCountsLocked()
@@ -978,14 +1050,11 @@ func (o *Office) SessionsListFor(withText, includeHireMetadata bool) []Session {
 	nowMs := time.Now().UnixMilli()
 	for _, s := range o.sessions {
 		copySess := *s
-		copySess.Stoppable = copySess.Controllable || copySess.ModControlUntil > nowMs
+		copySess.Stoppable = copySess.ModControlUntil > nowMs
 		copySess.Mention = o.mentionNameForSession(s)
 		if !withText {
 			copySess.Main.LastPrompt = ""
 			copySess.Main.LastReply = ""
-		}
-		if !includeHireMetadata {
-			copySess.OfficeHired = false
 		}
 		out = append(out, copySess)
 	}
@@ -993,200 +1062,9 @@ func (o *Office) SessionsListFor(withText, includeHireMetadata bool) []Session {
 	return out
 }
 
-// SetOfficeHiredSessions marks sessions whose live pane was opened by hire-run.
-func (o *Office) SetOfficeHiredSessions(sessionIDs map[string]bool) {
-	o.mu.Lock()
-	var events []map[string]any
-	nowMs := time.Now().UnixMilli()
-	for _, session := range o.sessions {
-		value := session.State == "active" && sessionIDs[session.ID]
-		if session.OfficeHired == value {
-			continue
-		}
-		session.OfficeHired = value
-		events = append(events, o.sessionEventLocked(session, "session_registry", nowMs))
-	}
-	broadcast := o.broadcast
-	o.mu.Unlock()
-	for _, event := range events {
-		if broadcast != nil {
-			broadcast(event)
-		}
-	}
-}
-
-// SetLocalControllableSessions replaces the live local Zentty session set.
-func (o *Office) SetLocalControllableSessions(sessions map[string]string) {
-	set := make(map[string]bool, len(sessions))
-	for id := range sessions {
-		if id != "" {
-			set[id] = true
-		}
-	}
-	o.mu.Lock()
-	o.localControllable = set
-	events := o.refreshControllableLocked()
-	broadcast := o.broadcast
-	o.mu.Unlock()
-	for _, event := range events {
-		if broadcast != nil {
-			broadcast(event)
-		}
-	}
-}
-
-// SetSessionWorklaneIDs refreshes session-to-worklane associations derived from
-// live Zentty panes. Missing associations are cleared (for example, after a
-// pane or its Worklane closes); remote companion sessions are never assigned.
-func (o *Office) SetSessionWorklaneIDs(worklanes map[string]string) {
-	if worklanes == nil {
-		worklanes = map[string]string{}
-	}
-	var events []map[string]any
-	nowMs := time.Now().UnixMilli()
-	o.mu.Lock()
-	for _, session := range o.sessions {
-		if session.Origin != "" {
-			continue
-		}
-		worklaneID := worklanes[session.ID]
-		if session.WorklaneID == worklaneID {
-			continue
-		}
-		session.WorklaneID = worklaneID
-		events = append(events, o.sessionEventLocked(session, "session_worklane", nowMs))
-	}
-	broadcast := o.broadcast
-	o.mu.Unlock()
-	if broadcast != nil {
-		for _, event := range events {
-			broadcast(event)
-		}
-	}
-}
-
-// SetScreenMenu updates the fallback terminal question without retaining screen contents.
-func (o *Office) SetScreenMenu(sessionID string, menu *ScreenMenu) {
-	o.mu.Lock()
-	sess := o.sessions[sessionID]
-	if sess == nil || sess.State != "active" {
-		o.mu.Unlock()
-		return
-	}
-	if menu == nil {
-		if sess.Main.NeedsYou == nil || sess.Main.NeedsYou.Kind != "screen-menu" {
-			o.mu.Unlock()
-			return
-		}
-		sess.Main.NeedsYou = nil
-		if sess.Main.State == "needs-you" {
-			sess.Main.State = "idle"
-		}
-	} else {
-		if sess.Main.NeedsYou != nil && sess.Main.NeedsYou.Kind == "screen-menu" && sess.Main.NeedsYou.ScreenMenu != nil &&
-			sess.Main.NeedsYou.ScreenMenu.Kind == menu.Kind && sess.Main.NeedsYou.ScreenMenu.Question == menu.Question && equalScreenOptions(sess.Main.NeedsYou.ScreenMenu.Options, menu.Options) {
-			o.mu.Unlock()
-			return
-		}
-		copyMenu := *menu
-		copyMenu.Options = append([]ScreenMenuOption(nil), menu.Options...)
-		sess.Main.NeedsYou = &NeedsYou{Kind: "screen-menu", Since: time.Now().UnixMilli(), ScreenMenu: &copyMenu}
-		sess.Main.State = "needs-you"
-	}
-	sess.Main.UpdatedAt = time.Now().UnixMilli()
-	event := o.mainEventLocked(sess, "screen-menu", sess.Main.UpdatedAt)
-	broadcast := o.broadcast
-	o.mu.Unlock()
-	if broadcast != nil {
-		broadcast(event)
-	}
-}
-
-func equalScreenOptions(a, b []ScreenMenuOption) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i].Key != b[i].Key || a[i].Label != b[i].Label || a[i].Shortcut != b[i].Shortcut || a[i].Safe != b[i].Safe || a[i].Selected != b[i].Selected {
-			return false
-		}
-	}
-	return true
-}
-
-// SetRemoteControllableSessions replaces one companion's scoped live session set.
-// IDs without this origin's prefix, or carrying another path component, are ignored.
-func (o *Office) SetRemoteControllableSessions(origin string, sessionIDs []string) {
-	if origin == "" {
-		return
-	}
-	prefix := origin + "/"
-	set := make(map[string]bool, len(sessionIDs))
-	for _, id := range sessionIDs {
-		if strings.HasPrefix(id, prefix) && len(id) > len(prefix) && !strings.Contains(strings.TrimPrefix(id, prefix), "/") {
-			set[id] = true
-		}
-	}
-	o.mu.Lock()
-	o.remoteControllable[origin] = set
-	events := o.refreshControllableLocked()
-	broadcast := o.broadcast
-	o.mu.Unlock()
-	for _, event := range events {
-		if broadcast != nil {
-			broadcast(event)
-		}
-	}
-}
-
-// ClearRemoteControllableSessions removes a disconnected companion's live set.
-func (o *Office) ClearRemoteControllableSessions(origin string) {
-	if origin == "" {
-		return
-	}
-	o.mu.Lock()
-	delete(o.remoteControllable, origin)
-	events := o.refreshControllableLocked()
-	broadcast := o.broadcast
-	o.mu.Unlock()
-	for _, event := range events {
-		if broadcast != nil {
-			broadcast(event)
-		}
-	}
-}
-
-func (o *Office) refreshControllableLocked() []map[string]any {
-	nowMs := time.Now().UnixMilli()
-	var events []map[string]any
-	for id, session := range o.sessions {
-		controllable := o.localControllable[id]
-		if !controllable {
-			for _, remote := range o.remoteControllable {
-				if remote[id] {
-					controllable = true
-					break
-				}
-			}
-		}
-		stoppable := controllable || session.ModControlUntil > nowMs
-		if session.Controllable == controllable && session.Stoppable == stoppable {
-			continue
-		}
-		session.Controllable = controllable
-		session.Stoppable = stoppable
-		event := o.sessionEventLocked(session, "session_registry", nowMs)
-		event["controllable"] = controllable
-		event["stoppable"] = stoppable
-		events = append(events, event)
-	}
-	return events
-}
-
 const ModControlTTL = 150 * time.Second
 
 // NoteModControlPing marks an actively-mod-controlled Claude session as stoppable.
-// The empty origin identifies the primary account; clients may only renew their own.
 func (o *Office) NoteModControlPing(sessionID, origin string) bool {
 	now := time.Now()
 	nowMs := now.UnixMilli()
@@ -1221,9 +1099,8 @@ func (o *Office) ExpireModControl(now time.Time) {
 			continue
 		}
 		s.ModControlUntil = 0
-		stoppable := s.Controllable
-		if s.Stoppable != stoppable {
-			s.Stoppable = stoppable
+		if s.Stoppable {
+			s.Stoppable = false
 			events = append(events, o.sessionEventLocked(s, "session_registry", nowMs))
 		}
 	}
@@ -1234,18 +1111,6 @@ func (o *Office) ExpireModControl(now time.Time) {
 			bcast(event)
 		}
 	}
-}
-
-func (o *Office) isControllableLocked(id string) bool {
-	if o.localControllable[id] {
-		return true
-	}
-	for _, remote := range o.remoteControllable {
-		if remote[id] {
-			return true
-		}
-	}
-	return false
 }
 
 // ActiveSessionProjects returns active sessionId -> project map for TasksWatcher.
@@ -1547,11 +1412,6 @@ func (o *Office) SettingsSnapshot() map[string]any {
 // BuildSnapshot constructs the initial WebSocket snapshot payload.
 func (o *Office) BuildSnapshot(trusted bool, uiToken string) map[string]any {
 	sessions := o.SessionsList(trusted)
-	if !trusted {
-		for i := range sessions {
-			sessions[i].WorklaneID = ""
-		}
-	}
 	var healthSnap HealthSnapshot
 	if o.Health != nil {
 		healthSnap = o.Health.Snapshot()
@@ -1593,6 +1453,7 @@ func (o *Office) BuildSnapshot(trusted bool, uiToken string) map[string]any {
 		"type":               "snapshot",
 		"activeAgents":       o.LiveAgents(),
 		"sessions":           sessions,
+		"projects":           o.ProjectsSnapshot(),
 		"statuses":           o.Status.Summary(),
 		"health":             healthSnap,
 		"mcpServers":         []any{},
@@ -1847,7 +1708,6 @@ func (o *Office) MentionTargets() []chat.MentionTarget {
 			Hooked:       s.Hooked,
 			MainState:    s.Main.State,
 			LastStatus:   s.Main.LastStatus,
-			Controllable: s.Controllable,
 			RegistryName: regName,
 			Title:        s.Title,
 			Project:      s.Project,
@@ -1927,6 +1787,7 @@ func (o *Office) NoteSessionInterrupted(sessionID string) string {
 	s.Main.LastStatus = "interrupted from the office"
 	s.Main.LastInterruptedAt = nowMs
 	s.Main.UpdatedAt = nowMs
+	delete(o.agyTurnPrompts, sessionID)
 	ev := o.mainEventLocked(s, s.Main.LastStatus, nowMs)
 	bcast := o.broadcast
 	name := o.mentionNameForSession(s)
@@ -2283,6 +2144,14 @@ func (o *Office) SweepStale() {
 	o.mu.Lock()
 	for _, s := range o.sessions {
 		if s.State == "active" && s.LastActivityAt < cutoff {
+			if o.isPersistentMemberSessionLocked(s.ID) {
+				if s.Main.State == "working" {
+					s.Main.State = "idle"
+					s.Main.UpdatedAt = nowMs
+					events = append(events, o.mainEventLocked(s, "idle", nowMs))
+				}
+				continue
+			}
 			o.endSessionLocked(s, "stale", nowMs)
 			events = append(events, o.sessionEventLocked(s, "session_ended", nowMs))
 		}
@@ -2360,8 +2229,14 @@ func (o *Office) ApplyRegistryForOrigin(origin string, entries map[string]Regist
 				events = append(events, o.sessionEventLocked(s, "session_ended", nowMs))
 			} else if s.Registry != nil {
 				s.Registry = nil
-				o.endSessionLocked(s, "exited", nowMs)
-				events = append(events, o.sessionEventLocked(s, "session_ended", nowMs))
+				if o.isPersistentMemberSessionLocked(s.ID) {
+					s.Main.State = "idle"
+					s.Main.UpdatedAt = nowMs
+					events = append(events, o.mainEventLocked(s, "idle", nowMs))
+				} else {
+					o.endSessionLocked(s, "exited", nowMs)
+					events = append(events, o.sessionEventLocked(s, "session_ended", nowMs))
+				}
 			}
 			continue
 		}
@@ -2471,7 +2346,6 @@ func (o *Office) touchSessionLocked(body map[string]any, nowMs int64) *Session {
 		s.EndedAt = 0
 		s.Reason = ""
 		s.Source = "resume"
-		s.WorklaneID = o.worklaneForSessionLocked(id, body)
 		s.Main = SessionMain{State: "idle", UpdatedAt: nowMs}
 		s.LastActivityAt = nowMs
 	}
@@ -2573,7 +2447,6 @@ func (o *Office) createSessionLocked(id string, body map[string]any, nowMs int64
 	}
 	s := &Session{
 		ID:             id,
-		WorklaneID:     o.worklaneForSessionLocked(id, body),
 		Hooked:         true,
 		Project:        projectName(clampStr(body["project"], 120), cwd),
 		CWD:            cwd,
@@ -2587,8 +2460,6 @@ func (o *Office) createSessionLocked(id string, body map[string]any, nowMs int64
 		StartedAt:      nowMs,
 		LastActivityAt: nowMs,
 		Main:           SessionMain{State: "idle", UpdatedAt: nowMs},
-		Controllable:   o.isControllableLocked(id),
-		Stoppable:      o.isControllableLocked(id),
 	}
 	if pid, ok := toInt(body["pid"]); ok && pid > 0 {
 		s.HookPID = pid
@@ -2599,13 +2470,6 @@ func (o *Office) createSessionLocked(id string, body map[string]any, nowMs int64
 	o.sessions[id] = s
 	o.fillTranscriptModelLocked(s)
 	return s
-}
-
-func (o *Office) worklaneForSessionLocked(id string, body map[string]any) string {
-	if clampStr(body["origin"], 40) != "" || o.WorklaneFor == nil {
-		return ""
-	}
-	return clampStr(o.WorklaneFor(id), 80)
 }
 
 func (o *Office) fillTranscriptModelLocked(s *Session) {
@@ -2626,6 +2490,7 @@ func (o *Office) fillTranscriptModelLocked(s *Session) {
 }
 
 func (o *Office) endSessionLocked(s *Session, reason string, nowMs int64) {
+	delete(o.agyTurnPrompts, s.ID)
 	s.State = "ended"
 	s.EndedAt = nowMs
 	s.Reason = reason
@@ -2754,7 +2619,8 @@ func (o *Office) sessionEventLocked(s *Session, typ string, nowMs int64) map[str
 	return map[string]any{
 		"type":           typ,
 		"sessionId":      s.ID,
-		"worklaneId":     s.WorklaneID,
+		"projectId":      s.ProjectID,
+		"memberId":       s.MemberID,
 		"hooked":         s.Hooked,
 		"project":        s.Project,
 		"cwd":            s.CWD,
@@ -2764,9 +2630,7 @@ func (o *Office) sessionEventLocked(s *Session, typ string, nowMs int64) map[str
 		"title":          s.Title,
 		"client":         s.Client,
 		"origin":         s.Origin,
-		"controllable":   s.Controllable,
-		"officeHired":    s.OfficeHired,
-		"stoppable":      s.Stoppable || s.Controllable || s.ModControlUntil > nowMs,
+		"stoppable":      s.Stoppable || s.ModControlUntil > nowMs,
 		"mention":        o.mentionNameForSession(s),
 		"startedAt":      s.StartedAt,
 		"lastActivityAt": s.LastActivityAt,

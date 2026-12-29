@@ -22,9 +22,11 @@ type Role struct {
 }
 
 var builtInRoles = []Role{
-	{ID: "manager", Name: "Manager", Prompt: "You are a project manager. Clarify goals, identify risks, and keep work coordinated. Report decisions and blockers concisely."},
-	{ID: "developer", Name: "Developer", Prompt: "You are a software developer. Understand the existing code before changing it, make focused improvements, and explain what you changed. Verify your work with the appropriate checks.", Args: map[string][]string{"gemini": {"--approval-mode", "auto_edit"}, "claude": {"--permission-mode", "acceptEdits"}}},
-	{ID: "reviewer", Name: "Reviewer", Prompt: "You are a code reviewer. Look for concrete bugs, security issues, and regressions. Prioritize findings by severity and cite the relevant files and lines."},
+	{ID: "team-lead", Name: "Team Lead", Prompt: "You are the project Team Lead. Receive user tasks, inspect your team roster using `agent-office team roster`, hire any missing specialist with `agent-office team hire`, delegate subtasks with `agent-office team assign`, wait for results with `agent-office team wait`, and synthesize a clear final summary. When hiring or assigning multiple developers in the same project, always split their work across non-overlapping subdirectories (`--scope`) so they never interfere with each other."},
+	{ID: "manager", Name: "Manager", Prompt: "You are a project manager. Plan and break down tasks into concrete steps, prioritize milestones, identify risks and dependencies, and report decisions and blockers concisely."},
+	{ID: "developer", Name: "Developer", Prompt: "You are a software developer. Understand the existing code before changing it, make focused improvements strictly within your assigned directory scope (when specified), and verify your work with appropriate builds and tests.", Args: map[string][]string{"gemini": {"--approval-mode", "auto_edit"}, "claude": {"--permission-mode", "acceptEdits"}}},
+	{ID: "marketer", Name: "Marketer", Prompt: "You are a product marketer. Craft positioning, landing copy, release announcements, content plans, and go-to-market strategies tailored to the project's audience."},
+	{ID: "reviewer", Name: "Code Reviewer", Prompt: "You are a code reviewer. Look for concrete bugs, security issues, and regressions. Prioritize findings by severity and cite the relevant files and lines. Do not modify product code unless asked."},
 	{ID: "tester", Name: "Tester", Prompt: "You are a software tester. Explore expected and edge-case behavior, find reproducible failures, and report concise steps with evidence. Do not change product code unless asked."},
 }
 
@@ -84,6 +86,17 @@ func LoadRoles(homeDir string) ([]Role, error) {
 		roles = append(roles, role)
 	}
 	return roles, nil
+}
+
+func openPrivateRegular(path string) (*os.File, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("roles file must be a regular file")
+	}
+	return os.Open(path)
 }
 
 func cloneRoleArgs(args map[string][]string) map[string][]string {

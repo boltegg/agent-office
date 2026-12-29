@@ -64,7 +64,7 @@ export type TransferWhy =
   | 'break'
   /** The boss, sent to a room the person put on the stage: he stands just inside its door */
   | 'drop-in'
-  /** The boss leaves the office unseen on a Worklane change before returning from the corridor. */
+  /** The boss leaves the office unseen on a project room change before returning from the corridor. */
 
 export interface Transfer {
   /** The room it is going to */

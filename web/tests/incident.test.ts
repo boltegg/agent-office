@@ -12,6 +12,12 @@ import {
   INCIDENT_CONFIG,
   createIncidentState,
   reduceIncident,
+  dispatchIncident,
+  clearIncident,
+  getIncident,
+  pinIncidentFromUrl,
+  subscribeIncidentTransitions,
+  _resetIncidentStoreForTests,
   recentFailures,
   failureToolFromStatus,
   formatClock,
@@ -455,5 +461,29 @@ describe('the alarm burst as prod goes down', () => {
     const peaks = total / period
     expect(peaks).toBe(3)
     expect(peaks / total).toBeLessThan(3)
+  })
+})
+
+describe('clearIncident', () => {
+  it('clears an active incident silently without firing transition listeners, and keeps pinned incidents', () => {
+    _resetIncidentStoreForTests()
+    let transitions = 0
+    const off = subscribeIncidentTransitions(() => { transitions++ })
+    dispatchIncident({ type: 'command', at: 1000, cmd: 'incident', reason: 'manual' })
+    expect(getIncident().variant).toBe('incident')
+    expect(transitions).toBe(1)
+
+    clearIncident()
+    expect(getIncident().variant).toBe('none')
+    expect(getIncident().failures).toHaveLength(0)
+    expect(transitions).toBe(1)
+
+    pinIncidentFromUrl()
+    clearIncident()
+    expect(getIncident().variant).toBe('incident')
+    expect(getIncident().pinned).toBe(true)
+
+    off()
+    _resetIncidentStoreForTests()
   })
 })

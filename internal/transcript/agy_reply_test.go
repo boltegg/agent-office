@@ -282,3 +282,34 @@ func writeAgyReplyFixtureNamed(t *testing.T, home, name, contents string) string
 	}
 	return path
 }
+
+func TestLastAgyReplyAndTurnStateAcceptDesktopRoot(t *testing.T) {
+	home := t.TempDir()
+	desktopPath := filepath.Join(home, ".gemini", "antigravity", "brain", "desktop-conv", ".system_generated", "logs", "transcript_full.jsonl")
+	if err := os.MkdirAll(filepath.Dir(desktopPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	contents := `{"type":"USER_INPUT","created_at":"2026-12-29T18:00:00Z","content":"hi"}` + "\n" +
+		`{"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-29T18:00:02Z","content":"desktop reply"}` + "\n"
+	if err := os.WriteFile(desktopPath, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := LastAgyReply(desktopPath, home); got != "desktop reply" {
+		t.Fatalf("desktop LastAgyReply = %q, want %q", got, "desktop reply")
+	}
+	state, reply, known := AgyTurnState(desktopPath, home, time.Time{})
+	if !known || state != "idle" || reply != "desktop reply" {
+		t.Fatalf("desktop AgyTurnState = (%q, %q, %v), want (idle, desktop reply, true)", state, reply, known)
+	}
+	// Paths outside both roots remain rejected.
+	outsidePath := filepath.Join(home, ".gemini", "other", "brain", "x", ".system_generated", "logs", "transcript_full.jsonl")
+	if err := os.MkdirAll(filepath.Dir(outsidePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outsidePath, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := LastAgyReply(outsidePath, home); got != "" {
+		t.Fatalf("outside LastAgyReply = %q, want empty", got)
+	}
+}

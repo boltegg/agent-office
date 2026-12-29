@@ -34,9 +34,14 @@ export interface Agent {
   room: RoomId              // which room the agent is currently in
   assignedRoom: RoomId      // where their desk is
   assignedSpotId?: string   // which spot they're assigned to
-  /** Zentty Worklane this worker belongs to; absent means Openspace */
-  worklaneId?: string
-  /** The boss is walking out of the office off-screen during a Worklane change. */
+  /** Project this team member belongs to; absent means Main Office */
+  projectId?: string
+  /** Persistent team member id inside the project roster */
+  memberId?: string
+  /** Relative subdirectory assigned to a developer for conflict-free parallel work */
+  assignedScope?: string
+  /** True for the project's default Team Lead slot (cannot be deleted, only reset) */
+  isDefaultLead?: boolean
   // Why a second spot: a visitor to another room (src/roomTransfer.ts) keeps its
   // own desk reserved, so the way back can never find it taken
   visitSpotId?: string      // the seat it holds in another room while it is away from its own
@@ -226,7 +231,7 @@ export interface BackgroundTask {
  */
 export interface SessionInfo {
   id: string
-  worklaneId?: string
+  projectId?: string
   project?: string
   cwd?: string
   title?: string
@@ -236,7 +241,7 @@ export interface SessionInfo {
   client?: string
   /** Paired client account name (e.g. "work"), set by the server from the client key */
   origin?: string
-  /** true when the session's live pane is in a local Zentty instance */
+  /** true when the session is controllable from the office */
   controllable?: boolean
   /** Session was started in a panel created by this office's hire flow. */
   officeHired?: boolean
@@ -334,7 +339,7 @@ export interface OfficeEvent {
     // Pipeline health (the status strip): the server's record, and the socket's own open/close
     | 'health' | 'connection'
     // A session's task list changed (server/tasks.js), or the snapshot's boards (src/taskBoard.ts)
-    | 'task_board' | 'session_worklane' | 'worklanes'
+    | 'task_board' | 'projects_catalog' | 'member_dismissed'
   agent?: Partial<Agent>
   agentId?: string
   status?: string
@@ -346,8 +351,10 @@ export interface OfficeEvent {
   // snapshot: every agent the server knows about (sent on each (re)connect), and the sessions
   activeAgents?: SnapshotAgent[]
   sessions?: SessionInfo[]
-  worklanes?: WorklaneInfo[]
-  worklaneId?: string
+  projects?: ProjectInfo[]
+  projectId?: string
+  memberId?: string
+  resetOnly?: boolean
   // snapshot: the permission dialogs waiting on the office, and the token that answers them
   pendingPermissions?: PendingPermission[]
   uiToken?: string
@@ -456,13 +463,45 @@ export interface OfficeEvent {
   socket?: 'open' | 'closed'
 }
 
-/** Safe label/catalog row published to trusted office pages. */
-export interface WorklaneInfo {
+/** Project room catalog row published by the server. */
+export interface TeamMemberInfo {
   id: string
+  projectId: string
+  name: string
+  role: string
+  isDefaultLead: boolean
+  agent: string
+  model: string
+  sessionId?: string
+  assignedScope?: string
+  status: string
+  hiredBy: string
+  createdAt: number
+}
+
+export interface TeamTaskInfo {
+  id: string
+  projectId: string
+  title: string
+  description: string
+  assignedMemberId?: string
+  scope?: string
+  createdBy: string
+  status: string
+  result?: string
+  createdAt: number
+  updatedAt: number
+}
+
+export interface ProjectInfo {
+  id: string
+  name: string
+  cwd: string
   order: number
-  isFocused: boolean
-  room: string
-  paneCount: number
+  defaultAgent: string
+  defaultModel: string
+  members: TeamMemberInfo[]
+  tasks?: TeamTaskInfo[]
 }
 
 import { BOSS_CONFIG } from './config'
@@ -471,6 +510,13 @@ export const AGENT_CONFIGS: Record<string, { color: string; emoji: string; title
   // The boss — configured via office.config.json. The object itself, not a
   // copy: loadRuntimeConfig (src/config.ts) updates it in place.
   'boss':                  BOSS_CONFIG,
+  // Team roles
+  'team-lead':             { color: '#f1c40f', emoji: '👑', title: 'Team Lead' },
+  'manager':               { color: '#1abc9c', emoji: '🗂️', title: 'Manager' },
+  'developer':             { color: '#2ecc71', emoji: '💻', title: 'Developer' },
+  'marketer':              { color: '#e84393', emoji: '📣', title: 'Marketer' },
+  'reviewer':              { color: '#3498db', emoji: '🔍', title: 'Reviewer' },
+  'tester':                { color: '#f39c12', emoji: '🧪', title: 'Tester' },
   // Subagents
   'debugger':              { color: '#e74c3c', emoji: '🔍', title: 'Debugger' },
   'code-reviewer':         { color: '#3498db', emoji: '📋', title: 'Reviewer' },

@@ -54,16 +54,6 @@ func runRelayWithProcessLookup(c *Client, tool, event string, stdin io.Reader, s
 	if name == "" {
 		name = safeEventName(tools.Short(payload["hook_event_name"], 60))
 	}
-	if tool == "gemini" && os.Getenv("AGENT_OFFICE_HIRED") == "1" {
-		if transcriptPath, ok := payload["transcript_path"].(string); ok {
-			if c.UpdateHiredTranscript != nil {
-				c.UpdateHiredTranscript(os.Getenv("ZENTTY_PANE_ID"), transcriptPath)
-			}
-		}
-	}
-	if os.Getenv("AGENT_OFFICE_RUN") != "1" {
-		updateZenttyPane(c, relaySessionID(tool, payload), tool, name == "SessionEnd")
-	}
 	if tool == "codex" && name == "PermissionRequest" && c.Token != "" && os.Getenv("AGENT_OFFICE_RUN") != "1" && hasAnswerPermissions(c.HomeDir) {
 		runCodexPermissionRequest(c, raw, stdout)
 		return

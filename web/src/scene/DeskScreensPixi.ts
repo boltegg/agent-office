@@ -276,6 +276,11 @@ export class DeskScreensPixi {
   private laptopGfx: Graphics | null = null
   private keyboardGfx: Graphics | null = null
   private bugGfx: Graphics | null = null
+  private lastScreenKey = ''
+  private lastDrawSec = -1
+  private glowDrawn = false
+  private kbDrawn = false
+  private bugDrawn = false
 
   constructor(geometry: DeskGeometry, spriteScaleX: number, spriteScaleY: number) {
     this.geometry = geometry
@@ -324,19 +329,29 @@ export class DeskScreensPixi {
   }
 
   setScreens(screens: DeskScreen): void {
-    this.screens = screens
+    if (screens[0] !== this.screens[0] || screens[1] !== this.screens[1]) {
+      this.screens = screens
+      this.lastScreenKey = ''
+    }
   }
 
   tick(elapsedSec: number): void {
     const move = !prefersReducedMotion()
     const screens = this.screens
+    const isStatic = (screens[0] === 'off' || screens[0] === 'idle') && (screens[1] === 'off' || screens[1] === 'idle')
+    const key = `${screens[0]}:${screens[1]}:${move ? 1 : 0}`
+    if (isStatic && key === this.lastScreenKey) return
+    if (!isStatic && key === this.lastScreenKey && elapsedSec - this.lastDrawSec < 1 / 12) return
+    this.lastScreenKey = key
+    this.lastDrawSec = elapsedSec
+
     const bug = screens[0] === 'bug'
     const glowColor = GLOW[bug ? 'bug' : screens.find(m => GLOW[m] !== undefined) ?? 'off']
 
     // Back glow
     if (this.geometry.glow) {
-      this.glowGfx.clear()
       if (glowColor !== undefined) {
+        this.glowGfx.clear()
         const g = this.geometry.glow
         let alpha = 0.75
         if (move) {
@@ -346,6 +361,10 @@ export class DeskScreensPixi {
         }
         this.glowGfx.ellipse(g.cx, g.cy, g.rx, g.ry).fill({ color: glowColor, alpha: alpha * 0.45 })
         this.glowGfx.ellipse(g.cx, g.cy, g.rx * 0.6, g.ry * 0.6).fill({ color: glowColor, alpha: alpha * 0.5 })
+        this.glowDrawn = true
+      } else if (this.glowDrawn) {
+        this.glowGfx.clear()
+        this.glowDrawn = false
       }
     }
 
@@ -380,9 +399,9 @@ export class DeskScreensPixi {
 
     // Keyboard
     if (this.keyboardGfx) {
-      this.keyboardGfx.clear()
       const mode = screens[0]
       if (move && mode !== 'off' && mode !== 'idle' && mode !== 'bug') {
+        this.keyboardGfx.clear()
         const keys: Array<[number, number, number]> = [
           [18, 30, 0.9], [42, 55, 0.7], [66, 25, 1.1], [30, 70, 0.8], [78, 60, 1.3], [55, 40, 0.6],
         ]
@@ -391,13 +410,17 @@ export class DeskScreensPixi {
           const alpha = p < 0.1 ? (p / 0.1) * 0.85 : p < 0.3 ? (1 - (p - 0.1) / 0.2) * 0.85 : 0
           if (alpha > 0.01) this.keyboardGfx.rect(x, y, 9, 14).fill({ color: 0xe2e8f0, alpha })
         }
+        this.kbDrawn = true
+      } else if (this.kbDrawn) {
+        this.keyboardGfx.clear()
+        this.kbDrawn = false
       }
     }
 
     // Bug walking between monitors
     if (this.bugGfx) {
-      this.bugGfx.clear()
       if (bug && this.geometry.screens.length >= 2) {
+        this.bugGfx.clear()
         const [ax, ay] = faceCentre(this.geometry.screens[0])
         const [bx, by] = faceCentre(this.geometry.screens[this.geometry.screens.length - 1])
         let bxPos = ax
@@ -435,6 +458,10 @@ export class DeskScreensPixi {
         this.bugGfx.ellipse(0, 0, 18, 13).fill(0x111111).stroke({ color: 0xfca5a5, width: 2 })
         this.bugGfx.moveTo(-18, 0).lineTo(14, 0).stroke({ color: 0xfca5a5, width: 2 })
         this.bugGfx.circle(21, 0, 8).fill(0x111111).stroke({ color: 0xfca5a5, width: 2 })
+        this.bugDrawn = true
+      } else if (this.bugDrawn) {
+        this.bugGfx.clear()
+        this.bugDrawn = false
       }
     }
   }

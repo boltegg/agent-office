@@ -58,6 +58,8 @@ export class FurnitureLayer {
   private onHoverLabel: (tooltip: { text: string; x: number; y: number } | null) => void
   private lastPrintJob: { ok: boolean; at: number } | null = null
   private printStartSec = -1
+  private printDrawn = new Set<string>()
+  private lastSteamDrawSec = -1
   private hoveredId: string | null = null
   private hoverGlow = (() => {
     const f = new GlowFilter({
@@ -294,13 +296,16 @@ export class FurnitureLayer {
 
   tick(elapsedSec: number): void {
     const move = !prefersReducedMotion()
+    const redrawSteam = this.lastSteamDrawSec < 0 || elapsedSec - this.lastSteamDrawSec >= 1 / 12
+    let steamDrew = false
     for (const entry of this.items.values()) {
       if (entry.desk) {
         entry.desk.tick(elapsedSec)
       }
-      if (entry.steamGfx && entry.sprite && entry.sprite.width > 0) {
+      if (entry.steamGfx && entry.sprite && entry.sprite.width > 0 && redrawSteam) {
         const g = entry.steamGfx
         g.clear()
+        steamDrew = true
         if (move) {
           const w = entry.sprite.width
           const h = entry.sprite.height
@@ -323,47 +328,55 @@ export class FurnitureLayer {
         }
       }
       if (entry.printGfx && entry.sprite && entry.sprite.width > 0) {
-        const g = entry.printGfx
-        g.clear()
-        if (this.lastPrintJob && this.printStartSec >= 0) {
+        const activePrint = Boolean(
+          this.lastPrintJob && this.printStartSec >= 0
+          && (elapsedSec - this.printStartSec) >= 0
+          && (elapsedSec - this.printStartSec) < 5,
+        )
+        if (activePrint) {
+          const g = entry.printGfx
+          g.clear()
           const age = elapsedSec - this.printStartSec
-          if (age >= 0 && age < 5) {
-            const p = age / 5
-            let alpha = 1
-            let dx = 0
-            let dy = 0
-            if (move) {
-              alpha = p < 0.15 ? p / 0.15 : p < 0.8 ? 1 : (1 - p) / 0.2
-              const slide = p < 0.35 ? p / 0.35 : 1
-              dx = 9 * (1 - slide)
-              dy = -9 * (1 - slide)
-            }
-            const w = entry.sprite.width
-            const h = entry.sprite.height
-            const sx = w / 100
-            const sy = h / 100
-            const ox = -w / 2 + dx * sx
-            const oy = -h + dy * sy
-            g.poly([
-              ox + 15 * sx, oy + 72 * sy,
-              ox + 37 * sx, oy + 63 * sy,
-              ox + 48 * sx, oy + 75 * sy,
-              ox + 25 * sx, oy + 83 * sy,
-            ]).fill({ color: 0xf8fafc, alpha }).stroke({ color: 0x94a3b8, width: 0.6 * sx, alpha })
-            g.poly([
-              ox + 17.5 * sx, oy + 72 * sy,
-              ox + 37 * sx, oy + 64 * sy,
-              ox + 39 * sx, oy + 66.5 * sy,
-              ox + 19.5 * sx, oy + 74.5 * sy,
-            ]).fill({ color: this.lastPrintJob.ok ? 0x22c55e : 0xef4444, alpha })
-            for (let i = 0; i < 3; i++) {
-              g.moveTo(ox + (22 + i * 2) * sx, oy + (76 + i * 2.2) * sy)
-              g.lineTo(ox + (38 + i * 2) * sx, oy + (69.5 + i * 2.2) * sy)
-              g.stroke({ color: 0x94a3b8, width: 0.8 * sx, alpha })
-            }
+          const p = age / 5
+          let alpha = 1
+          let dx = 0
+          let dy = 0
+          if (move) {
+            alpha = p < 0.15 ? p / 0.15 : p < 0.8 ? 1 : (1 - p) / 0.2
+            const slide = p < 0.35 ? p / 0.35 : 1
+            dx = 9 * (1 - slide)
+            dy = -9 * (1 - slide)
           }
+          const w = entry.sprite.width
+          const h = entry.sprite.height
+          const sx = w / 100
+          const sy = h / 100
+          const ox = -w / 2 + dx * sx
+          const oy = -h + dy * sy
+          g.poly([
+            ox + 15 * sx, oy + 72 * sy,
+            ox + 37 * sx, oy + 63 * sy,
+            ox + 48 * sx, oy + 75 * sy,
+            ox + 25 * sx, oy + 83 * sy,
+          ]).fill({ color: 0xf8fafc, alpha }).stroke({ color: 0x94a3b8, width: 0.6 * sx, alpha })
+          g.poly([
+            ox + 17.5 * sx, oy + 72 * sy,
+            ox + 37 * sx, oy + 64 * sy,
+            ox + 39 * sx, oy + 66.5 * sy,
+            ox + 19.5 * sx, oy + 74.5 * sy,
+          ]).fill({ color: this.lastPrintJob!.ok ? 0x22c55e : 0xef4444, alpha })
+          for (let i = 0; i < 3; i++) {
+            g.moveTo(ox + (22 + i * 2) * sx, oy + (76 + i * 2.2) * sy)
+            g.lineTo(ox + (38 + i * 2) * sx, oy + (69.5 + i * 2.2) * sy)
+            g.stroke({ color: 0x94a3b8, width: 0.8 * sx, alpha })
+          }
+          this.printDrawn.add(entry.id)
+        } else if (this.printDrawn.has(entry.id)) {
+          entry.printGfx.clear()
+          this.printDrawn.delete(entry.id)
         }
       }
     }
+    if (steamDrew) this.lastSteamDrawSec = elapsedSec
   }
 }

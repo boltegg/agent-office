@@ -173,7 +173,7 @@ export function postSetting(body: Record<string, unknown>): Promise<boolean> {
   return postWithUiToken('/settings', body)
 }
 
-/** Send Escape to a controllable live Zentty session. */
+/** Send Escape to a controllable live session. */
 export async function interruptSession(sessionId: string): Promise<{ ok: true } | { ok: false; reason: string }> {
   const uiToken = getUiToken()
   if (!uiToken) return { ok: false, reason: 'unauthorized' }

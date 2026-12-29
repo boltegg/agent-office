@@ -22,7 +22,18 @@ export function pctToWorld(xPct: number, yPct: number): { x: number; y: number }
   return { x: pctToWorldX(xPct), y: pctToWorldY(yPct) }
 }
 
-/** Whether the user prefers reduced motion (evaluated dynamically). */
+let reducedMotionQuery: MediaQueryList | null | undefined
+let reducedMotionValue = false
+
+/** Whether the user prefers reduced motion (cached via matchMedia change listener). */
 export function prefersReducedMotion(): boolean {
-  return typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+  if (typeof window === 'undefined' || !window.matchMedia) return false
+  if (reducedMotionQuery === undefined) {
+    reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)')
+    reducedMotionValue = !!reducedMotionQuery.matches
+    reducedMotionQuery.addEventListener?.('change', event => {
+      reducedMotionValue = event.matches
+    })
+  }
+  return reducedMotionValue
 }

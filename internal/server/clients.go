@@ -76,13 +76,9 @@ func (s *Server) isClientAuthRequest(r *http.Request) bool {
 func isClientAllowedRoute(method, path string) bool {
 	switch method {
 	case http.MethodPost:
-		return path == "/event" || path == "/status" || path == "/prompt-claim" || path == "/mod-ping" || path == "/state/panes" || path == "/state/launches" || path == "/state/hired" || strings.HasPrefix(path, "/hook/") || strings.HasPrefix(path, "/state/launches/")
+		return path == "/event" || path == "/status" || path == "/prompt-claim" || path == "/mod-ping" || strings.HasPrefix(path, "/hook/")
 	case http.MethodGet:
-		return strings.HasPrefix(path, "/permission/") || path == "/companion/ws" || path == "/companion/status" || path == "/state/panes" || strings.HasPrefix(path, "/state/panes/") || strings.HasPrefix(path, "/state/launches/") || path == "/state/hired" || strings.HasPrefix(path, "/state/hired/")
-	case http.MethodDelete:
-		return strings.HasPrefix(path, "/state/panes/") || strings.HasPrefix(path, "/state/hired/") || strings.HasPrefix(path, "/state/launches/")
-	case http.MethodPatch:
-		return strings.HasPrefix(path, "/state/hired/")
+		return strings.HasPrefix(path, "/permission/") || path == "/companion/ws" || path == "/companion/status"
 	default:
 		return false
 	}
@@ -320,9 +316,6 @@ func (s *Server) handlePostClientRevoke(w http.ResponseWriter, _ *http.Request, 
 	}
 	if s.companion != nil {
 		s.companion.CloseByClient(name)
-	}
-	if s.office != nil {
-		s.office.ClearRemoteControllableSessions(name)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": name})
 }

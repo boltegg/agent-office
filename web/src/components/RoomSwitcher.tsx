@@ -1,16 +1,5 @@
 /**
  * RoomSwitcher - the small floor plan in the stage's corner: who is where, and a click shows that room.
- *
- * Draws the model from src/roomSwitcher.ts: the open rooms as boxes standing
- * on the corridor strip, a dot per agent in each, a mark on a room where a
- * session waits on you (amber "!") or something went wrong (red "×"), and a
- * ring around the room the stage shows. With only the office open the model
- * is empty and this renders nothing, so an office without the extra rooms has
- * no switcher in its DOM.
- *
- * Every room is a real <button> (Tab reaches it, Enter / Space shows the
- * room); the arrow keys also move between them, as in a toolbar. It never
- * switches rooms by itself: the marks say where to look, the user decides.
  */
 
 import React, { useRef } from 'react'
@@ -20,11 +9,10 @@ import { useT } from '../i18n'
 import '../styles/room-switcher.css'
 
 interface RoomSwitcherProps {
-  /** The plan (src/roomSwitcher.ts switcherModel); empty draws nothing */
   rooms: PlanRoom[]
-  /** The user picked a room */
   onSelect: (room: RoomId) => void
-  onSelectWorklane: (id: string | null) => void
+  onSelectProject: (id: string | null) => void
+  onAddProject?: () => void
 }
 
 const MARK_TEXT: Record<NonNullable<PlanRoom['mark']>, string> = { 'needs-you': '!', trouble: '×' }
@@ -36,8 +24,8 @@ const RoomButton: React.FC<{ room: PlanRoom; onChoose: (room: PlanRoom) => void 
     aria-pressed={room.current}
     aria-label={planRoomLabel(room)}
     title={planRoomLabel(room)}
-    data-room={room.worklaneId ? undefined : room.id}
-    data-worklane={room.worklaneId}
+    data-room={room.projectId ? undefined : room.id}
+    data-project={room.projectId}
     onClick={() => onChoose(room)}
   >
     <span className="plan-name" aria-hidden="true">{room.short}</span>
@@ -49,19 +37,13 @@ const RoomButton: React.FC<{ room: PlanRoom; onChoose: (room: PlanRoom) => void 
   </button>
 )
 
-/**
- * The floor plan.
- * @returns the plan, or null when there is no room to switch to
- */
-export default function RoomSwitcher({ rooms, onSelect, onSelectWorklane }: RoomSwitcherProps) {
+export default function RoomSwitcher({ rooms, onSelect, onSelectProject, onAddProject }: RoomSwitcherProps) {
   const ref = useRef<HTMLDivElement>(null)
   const tr = useT()
   if (rooms.length === 0) return null
   const boxes = rooms.filter(room => room.place === 'room')
   const hub = rooms.find(room => room.place === 'hub')
 
-  // Arrow keys walk the buttons in DOM order (boxes left to right, then the
-  // corridor); Up / Down hop between the row of boxes and the corridor
   const onKeyDown = (e: React.KeyboardEvent) => {
     const buttons = Array.from(ref.current?.querySelectorAll<HTMLButtonElement>('button.plan-room') ?? [])
     const at = buttons.indexOf(document.activeElement as HTMLButtonElement)
@@ -90,10 +72,22 @@ export default function RoomSwitcher({ rooms, onSelect, onSelectWorklane }: Room
     >
       <div className="plan-row">
         {boxes.map(room => <RoomButton key={room.id} room={room} onChoose={selected => {
-          if (selected.worklaneId) onSelectWorklane(selected.worklaneId)
-          else if (selected.id === OFFICE_ROOM) onSelectWorklane(null)
+          if (selected.projectId) onSelectProject(selected.projectId)
+          else if (selected.id === OFFICE_ROOM) onSelectProject(null)
           else onSelect(selected.id as RoomId)
         }} />)}
+        {onAddProject && (
+          <button
+            type="button"
+            className="plan-room plan-room-add"
+            aria-label={tr('ui.project.addButton')}
+            title={tr('ui.project.addButton')}
+            data-testid="add-project-button"
+            onClick={onAddProject}
+          >
+            <span className="plan-name" aria-hidden="true">+</span>
+          </button>
+        )}
       </div>
       {hub && <RoomButton room={hub} onChoose={() => onSelect(HUB_ROOM)} />}
     </div>

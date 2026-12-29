@@ -10,7 +10,6 @@ import (
 
 	"github.com/alexpalyan/agent-office/internal/agy"
 	"github.com/alexpalyan/agent-office/internal/auth"
-	"github.com/alexpalyan/agent-office/internal/control"
 	"github.com/alexpalyan/agent-office/internal/state"
 	"github.com/alexpalyan/agent-office/internal/transcript"
 	"github.com/coder/websocket"
@@ -40,9 +39,14 @@ type asyncQuestionsWaiter struct {
 	ch        chan []transcript.AsyncQuestion
 }
 
+type companionResult struct {
+	OK     bool   `json:"ok"`
+	Reason string `json:"reason,omitempty"`
+}
+
 type deliveryWaiter struct {
 	origin string
-	ch     chan control.Result
+	ch     chan companionResult
 }
 
 // CompanionHub manages authenticated client companion WebSockets and transcript RPCs.
@@ -67,14 +71,14 @@ func NewCompanionHub() *CompanionHub {
 }
 
 // DeliverPrompt asks the authenticated companion for origin to deliver text to a local session.
-func (h *CompanionHub) DeliverPrompt(ctx context.Context, origin, scopedSessionID, tool, text string, afterInterrupt bool, main state.SessionMain) control.Result {
+func (h *CompanionHub) DeliverPrompt(ctx context.Context, origin, scopedSessionID, tool, text string, afterInterrupt bool, main state.SessionMain) companionResult {
 	extra := map[string]any{"text": text, "afterInterrupt": afterInterrupt}
 	addOfficeState(extra, main)
 	return h.requestControl(ctx, origin, scopedSessionID, tool, "deliver_prompt", extra, 20*time.Second)
 }
 
-// InterruptSession asks the owning companion to send Escape to a local pane.
-func (h *CompanionHub) InterruptSession(ctx context.Context, origin, scopedSessionID, tool string, main state.SessionMain) control.Result {
+// InterruptSession asks the owning companion to interrupt a local session.
+func (h *CompanionHub) InterruptSession(ctx context.Context, origin, scopedSessionID, tool string, main state.SessionMain) companionResult {
 	extra := map[string]any{}
 	addOfficeState(extra, main)
 	return h.requestControl(ctx, origin, scopedSessionID, tool, "interrupt", extra, 10*time.Second)
@@ -88,29 +92,24 @@ func addOfficeState(extra map[string]any, main state.SessionMain) {
 	}
 }
 
-// SteerCodexDuringTurn asks the owning companion to perform screen-checked Codex steering.
-func (h *CompanionHub) SteerCodexDuringTurn(ctx context.Context, origin, scopedSessionID, text string) control.Result {
-	return h.requestControl(ctx, origin, scopedSessionID, "codex", "steer_codex", map[string]any{"text": text}, 10*time.Second)
-}
-
-func (h *CompanionHub) requestControl(ctx context.Context, origin, scopedSessionID, tool, kind string, extra map[string]any, timeout time.Duration) control.Result {
+func (h *CompanionHub) requestControl(ctx context.Context, origin, scopedSessionID, tool, kind string, extra map[string]any, timeout time.Duration) companionResult {
 	prefix := origin + "/"
 	if h == nil || origin == "" || !strings.HasPrefix(scopedSessionID, prefix) {
-		return control.Result{Reason: "bad-session"}
+		return companionResult{Reason: "bad-session"}
 	}
 	rawID := strings.TrimPrefix(scopedSessionID, prefix)
 	if rawID == "" || strings.Contains(rawID, "/") {
-		return control.Result{Reason: "bad-session"}
+		return companionResult{Reason: "bad-session"}
 	}
 	h.mu.Lock()
 	cc := h.conns[origin]
 	h.mu.Unlock()
 	if cc == nil {
-		return control.Result{Reason: "companion-offline"}
+		return companionResult{Reason: "companion-offline"}
 	}
 	reqID, err := auth.RandomHex(8)
 	if err != nil {
-		return control.Result{Reason: "request-failed"}
+		return companionResult{Reason: "request-failed"}
 	}
 	body := map[string]any{"type": kind, "requestId": reqID, "sessionId": rawID, "tool": tool}
 	for key, value := range extra {
@@ -118,9 +117,9 @@ func (h *CompanionHub) requestControl(ctx context.Context, origin, scopedSession
 	}
 	payload, err := json.Marshal(body)
 	if err != nil {
-		return control.Result{Reason: "request-failed"}
+		return companionResult{Reason: "request-failed"}
 	}
-	w := &deliveryWaiter{origin: origin, ch: make(chan control.Result, 1)}
+	w := &deliveryWaiter{origin: origin, ch: make(chan companionResult, 1)}
 	h.mu.Lock()
 	h.deliveries[reqID] = w
 	h.mu.Unlock()
@@ -132,7 +131,7 @@ func (h *CompanionHub) requestControl(ctx context.Context, origin, scopedSession
 	select {
 	case cc.send <- payload:
 	default:
-		return control.Result{Reason: "companion-unavailable"}
+		return companionResult{Reason: "companion-unavailable"}
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -140,11 +139,11 @@ func (h *CompanionHub) requestControl(ctx context.Context, origin, scopedSession
 	case result := <-w.ch:
 		return result
 	case <-waitCtx.Done():
-		return control.Result{Reason: "companion-timeout"}
+		return companionResult{Reason: "companion-timeout"}
 	}
 }
 
-func (h *CompanionHub) deliverResult(origin, reqID string, result control.Result) {
+func (h *CompanionHub) deliverResult(origin, reqID string, result companionResult) {
 	if h == nil || reqID == "" || origin == "" {
 		return
 	}
@@ -396,17 +395,12 @@ func (s *Server) handleCompanionWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	defer func() {
-		cleared := false
 		s.companion.mu.Lock()
 		if s.companion.conns[origin] == cc {
 			delete(s.companion.conns, origin)
 			s.companion.status[origin] = CompanionStatus{Online: false, LastSeenAt: time.Now().UnixMilli()}
-			cleared = true
 		}
 		s.companion.mu.Unlock()
-		if cleared && s.office != nil {
-			s.office.ClearRemoteControllableSessions(origin)
-		}
 		_ = conn.Close(websocket.StatusNormalClosure, "")
 	}()
 
@@ -475,23 +469,6 @@ func (s *Server) handleCompanionMessage(origin string, data []byte) {
 			}
 			s.office.EndExitedAgySessionsForOrigin(origin, live)
 		}
-	case "zentty_panes":
-		if s.office != nil {
-			prefix := origin + "/"
-			scoped := make([]string, 0, len(msg.SessionIDs))
-			for _, id := range msg.SessionIDs {
-				if strings.HasPrefix(id, prefix) {
-					if len(id) > len(prefix) && !strings.Contains(strings.TrimPrefix(id, prefix), "/") {
-						scoped = append(scoped, id)
-					}
-					continue
-				}
-				if id != "" && !strings.Contains(id, "/") {
-					scoped = append(scoped, prefix+id)
-				}
-			}
-			s.office.SetRemoteControllableSessions(origin, scoped)
-		}
 	case "agy_log":
 		if s.office != nil && msg.LogEntry != nil {
 			s.office.HandleAgyLogEntryForOrigin(origin, *msg.LogEntry)
@@ -518,15 +495,15 @@ func (s *Server) handleCompanionMessage(origin string, data []byte) {
 		}
 	case "deliver_result":
 		if s.companion != nil {
-			s.companion.deliverResult(origin, msg.RequestID, control.Result{OK: msg.OK, Reason: msg.Reason})
+			s.companion.deliverResult(origin, msg.RequestID, companionResult{OK: msg.OK, Reason: msg.Reason})
 		}
 	case "interrupt_result":
 		if s.companion != nil {
-			s.companion.deliverResult(origin, msg.RequestID, control.Result{OK: msg.OK, Reason: msg.Reason})
+			s.companion.deliverResult(origin, msg.RequestID, companionResult{OK: msg.OK, Reason: msg.Reason})
 		}
 	case "steer_result":
 		if s.companion != nil {
-			s.companion.deliverResult(origin, msg.RequestID, control.Result{OK: msg.OK, Reason: msg.Reason})
+			s.companion.deliverResult(origin, msg.RequestID, companionResult{OK: msg.OK, Reason: msg.Reason})
 		}
 	}
 }

@@ -46,7 +46,7 @@ import { readFileSync } from 'node:fs'
 import { BOSS_NAME } from '../src/config'
 import { openRoomSet } from '../src/roomAccess'
 import { OFFICE_ROOM, type RoomId } from '../src/rooms'
-import { buildRoomCatalog, getRoom, worklaneRoomId } from '../src/roomCatalog'
+import { buildRoomCatalog, getRoom, projectRoomId } from '../src/roomCatalog'
 import { AGENT_CONFIGS, type Agent, type ServerHealth } from '../src/types'
 
 // ---------------------------------------------------------------------------
@@ -114,199 +114,231 @@ function fullOffice(n: number): OfficeState {
 // C13 — a status that arrives mid-walk waits for the desk
 // ---------------------------------------------------------------------------
 
-describe('Worklane desk allocation', () => {
-  it('seats snapshot agents in a Worklane when its catalog is available on the first reduction', () => {
-    const lane = { id: 'snapshot-lane', order: 1, isFocused: false, room: 'Snapshot room', paneCount: 1 }
-    const catalog = buildRoomCatalog([lane])
-    const e = env({ roomCatalog: catalog, openRooms: new Set([...openRoomSet([], true), worklaneRoomId(lane.id)]) })
+const testProj = (id: string, order = 1, name = `Project ${order}`) => ({
+  id, name, cwd: `/tmp/${id}`, order, defaultAgent: 'agy', defaultModel: 'gemini-4-neon-high', members: [],
+})
+
+describe('Project room desk allocation', () => {
+  it('seats snapshot agents in a project room when its catalog is available on the first reduction', () => {
+    const proj = testProj('snapshot-proj', 1, 'Snapshot room')
+    const catalog = buildRoomCatalog([proj])
+    const e = env({ roomCatalog: catalog, openRooms: new Set([...openRoomSet([], true), projectRoomId(proj.id)]) })
     const { state } = reduceOffice(emptyOffice(), {
       type: 'snapshot',
       activeAgents: [{ id: 'snapshot-worker', name: 'Worker', role: 'debugger', state: 'working', sessionId: 'snapshot-session' }],
-      sessions: [{ id: 'snapshot-session', project: 'office', worklaneId: lane.id, state: 'active', hooked: true }],
-      worklanes: [lane],
+      sessions: [{ id: 'snapshot-session', project: 'office', projectId: proj.id, state: 'active', hooked: true }],
+      projects: [proj],
     }, e)
-    expect(agent(state, mainId('snapshot-session'))).toMatchObject({ assignedRoom: worklaneRoomId(lane.id) })
-    expect(agent(state, 'snapshot-worker')).toMatchObject({ assignedRoom: worklaneRoomId(lane.id) })
-    expect(agent(settle(state, e).state, 'snapshot-worker')!.room).toBe(worklaneRoomId(lane.id))
+    expect(agent(state, mainId('snapshot-session'))).toMatchObject({ assignedRoom: projectRoomId(proj.id) })
+    expect(agent(state, 'snapshot-worker')).toMatchObject({ assignedRoom: projectRoomId(proj.id) })
+    expect(agent(settle(state, e).state, 'snapshot-worker')!.room).toBe(projectRoomId(proj.id))
   })
 
-  it('walks snapshot agents in a Worklane to their own desks, not to the room door by the printer', () => {
-    const lane = { id: 'desk-lane', order: 1, isFocused: false, room: 'Desk room', paneCount: 3 }
-    const catalog = buildRoomCatalog([lane])
-    const e = env({ roomCatalog: catalog, openRooms: new Set([...openRoomSet([], true), worklaneRoomId(lane.id)]) })
+  it('walks snapshot agents in a project room to their own desks', () => {
+    const proj = testProj('desk-proj', 1, 'Desk room')
+    const catalog = buildRoomCatalog([proj])
+    const e = env({ roomCatalog: catalog, openRooms: new Set([...openRoomSet([], true), projectRoomId(proj.id)]) })
     const ids = ['a', 'b', 'c']
     const { state } = reduceOffice(emptyOffice(), {
       type: 'snapshot',
       activeAgents: ids.map(id => ({ id: `w-${id}`, name: id, role: 'debugger', state: 'working', sessionId: `s-${id}` })),
-      sessions: ids.map(id => ({ id: `s-${id}`, project: 'office', worklaneId: lane.id, state: 'active', hooked: true })),
-      worklanes: [lane],
+      sessions: ids.map(id => ({ id: `s-${id}`, project: 'office', projectId: proj.id, state: 'active', hooked: true })),
+      projects: [proj],
     }, e)
     const settled = settle(state, e).state
-    for (const a of settled.agents.filter(x => x.assignedRoom === worklaneRoomId(lane.id))) {
-      expect(a.room).toBe(worklaneRoomId(lane.id))
+    for (const a of settled.agents.filter(x => x.assignedRoom === projectRoomId(proj.id))) {
+      expect(a.room).toBe(projectRoomId(proj.id))
       expect(a.targetPosition).toEqual(a.deskPosition)
       expect(a.position).toEqual(a.deskPosition)
     }
   })
 
-  it('walks a subagent spawned live in a Worklane to a free desk of that room', () => {
-    const lane = { id: 'sub-lane', order: 1, isFocused: false, room: 'Sub room', paneCount: 1 }
-    const e = env({ roomCatalog: buildRoomCatalog([lane]), openRooms: new Set([...openRoomSet([], true), worklaneRoomId(lane.id)]) })
+  it('walks a subagent spawned live in a project room to a free desk of that room', () => {
+    const proj = testProj('sub-proj', 1, 'Sub room')
+    const e = env({ roomCatalog: buildRoomCatalog([proj]), openRooms: new Set([...openRoomSet([], true), projectRoomId(proj.id)]) })
     let state = reduceOffice(emptyOffice(), {
       type: 'snapshot', activeAgents: [],
-      sessions: [{ id: 'sub-session', project: 'office', worklaneId: lane.id, state: 'active', hooked: true }],
-      worklanes: [lane],
+      sessions: [{ id: 'sub-session', project: 'office', projectId: proj.id, state: 'active', hooked: true }],
+      projects: [proj],
     }, e).state
     state = settle(state, e).state
     state = reduceOffice(state, { type: 'agent_spawned', agent: { id: 'sub-1', name: 'Sub', role: 'debugger', sessionId: 'sub-session' } }, e).state
     const a = agent(settle(state, e).state, 'sub-1')!
-    expect(a.room).toBe(worklaneRoomId(lane.id))
+    expect(a.room).toBe(projectRoomId(proj.id))
     expect(a.position).toEqual(a.deskPosition)
   })
 
-  it('moves office agents into a Worklane when its catalog arrives later, leaving unassigned agents in the office', () => {
-    const lane = { id: 'late-lane', order: 2, isFocused: false, room: 'Late room', paneCount: 1 }
+  it('moves office agents into a project room when its catalog arrives later, leaving unassigned agents in the office', () => {
+    const proj = testProj('late-proj', 2, 'Late room')
     const withoutCatalog = reduceOffice(emptyOffice(), {
       type: 'agent_spawned',
-      agent: { id: 'late-worker', name: 'Late worker', role: 'debugger', sessionId: 'late-session', worklaneId: lane.id },
+      agent: { id: 'late-worker', name: 'Late worker', role: 'debugger', sessionId: 'late-session', projectId: proj.id },
     }, env()).state
     const withCatalog = reduceOffice(withoutCatalog, {
       type: 'agent_spawned', agent: { id: 'office-worker', name: 'Office worker', role: 'debugger' },
     }, env()).state
-    const e = env({ roomCatalog: buildRoomCatalog([lane]), openRooms: new Set([...openRoomSet([], true), worklaneRoomId(lane.id)]) })
-    const { state } = reduceOffice(withCatalog, { type: 'worklanes', worklanes: [lane] }, e)
-    expect(agent(state, 'late-worker')).toMatchObject({ assignedRoom: worklaneRoomId(lane.id), state: 'changing-room' })
-    expect(state.meta['late-worker']?.transfer?.to).toBe(worklaneRoomId(lane.id))
+    const e = env({ roomCatalog: buildRoomCatalog([proj]), openRooms: new Set([...openRoomSet([], true), projectRoomId(proj.id)]) })
+    const { state } = reduceOffice(withCatalog, { type: 'projects_catalog', projects: [proj] }, e)
+    expect(agent(state, 'late-worker')).toMatchObject({ assignedRoom: projectRoomId(proj.id), state: 'changing-room' })
+    expect(state.meta['late-worker']?.transfer?.to).toBe(projectRoomId(proj.id))
     expect(agent(state, 'office-worker')?.assignedRoom).toBe(OFFICE_ROOM)
-    expect(agent(settle(state, e).state, 'late-worker')!.room).toBe(worklaneRoomId(lane.id))
+    expect(agent(settle(state, e).state, 'late-worker')!.room).toBe(projectRoomId(proj.id))
   })
 
-  it('allocates desks independently per Worklane and keeps the boss desk reserved', () => {
-    const catalog = buildRoomCatalog([
-      { id: 'lane-a', order: 1, isFocused: false, room: 'A', paneCount: 1 },
-      { id: 'lane-b', order: 2, isFocused: false, room: 'B', paneCount: 1 },
-    ])
+  it('allocates desks independently per project room and keeps the boss desk reserved', () => {
+    const catalog = buildRoomCatalog([testProj('proj-a', 1, 'A'), testProj('proj-b', 2, 'B')])
     const state = initialOfficeState([createAgent({ id: BOSS_ID, name: 'Boss', role: 'boss', spot: MAIN_ROOM.agentSpots.find(s => s.id === 'spot-1')!, hiredAt: 1 })], 1)
-    const laneA = createAgent({ id: 'a', name: 'A', role: 'developer', spot: MAIN_ROOM.agentSpots.find(s => s.id === 'spot-2')!, hiredAt: 1 })
-    const laneB = createAgent({ id: 'b', name: 'B', role: 'developer', spot: MAIN_ROOM.agentSpots.find(s => s.id === 'spot-2')!, hiredAt: 1 })
+    const projA = createAgent({ id: 'a', name: 'A', role: 'developer', spot: MAIN_ROOM.agentSpots.find(s => s.id === 'spot-2')!, hiredAt: 1 })
+    const projB = createAgent({ id: 'b', name: 'B', role: 'developer', spot: MAIN_ROOM.agentSpots.find(s => s.id === 'spot-2')!, hiredAt: 1 })
     const roster = [
       ...state.agents,
-      { ...laneA, worklaneId: 'lane-a', room: worklaneRoomId('lane-a'), assignedRoom: worklaneRoomId('lane-a') },
-      { ...laneB, worklaneId: 'lane-b', room: worklaneRoomId('lane-b'), assignedRoom: worklaneRoomId('lane-b') },
+      { ...projA, projectId: 'proj-a', room: projectRoomId('proj-a'), assignedRoom: projectRoomId('proj-a') },
+      { ...projB, projectId: 'proj-b', room: projectRoomId('proj-b'), assignedRoom: projectRoomId('proj-b') },
     ]
-    expect(pickSpot(roster, 'developer', 'lane-a', catalog)?.id).toBe('spot-3')
-    expect(pickSpot(roster, 'developer', 'lane-b', catalog)?.id).toBe('spot-3')
+    expect(pickSpot(roster, 'developer', 'proj-a', catalog)?.id).toBe('spot-3')
+    expect(pickSpot(roster, 'developer', 'proj-b', catalog)?.id).toBe('spot-3')
   })
 
-  it('sends a Worklane hire from the corridor into its physical room', () => {
-    const catalog = buildRoomCatalog([{ id: 'lane-a', order: 1, isFocused: false, room: 'A', paneCount: 1 }])
-    const e = env({ roomCatalog: catalog, openRooms: new Set([...openRoomSet([], true), worklaneRoomId('lane-a')]) })
+  it('sends a project hire from the corridor into its physical room', () => {
+    const catalog = buildRoomCatalog([testProj('proj-a', 1, 'A')])
+    const e = env({ roomCatalog: catalog, openRooms: new Set([...openRoomSet([], true), projectRoomId('proj-a')]) })
     const result = reduceOffice(emptyOffice(), {
-      type: 'agent_spawned', agent: { id: 'lane-worker', name: 'Lane', role: 'developer', worklaneId: 'lane-a' },
+      type: 'agent_spawned', agent: { id: 'proj-worker', name: 'Lane', role: 'developer', projectId: 'proj-a' },
     }, e)
-    expect(agent(result.state, 'lane-worker')).toMatchObject({ room: 'corridor', assignedRoom: worklaneRoomId('lane-a'), worklaneId: 'lane-a' })
-    expect(result.state.meta['lane-worker']?.transfer).toMatchObject({ to: worklaneRoomId('lane-a'), why: 'arrive' })
+    expect(agent(result.state, 'proj-worker')).toMatchObject({ room: 'corridor', assignedRoom: projectRoomId('proj-a'), projectId: 'proj-a' })
+    expect(result.state.meta['proj-worker']?.transfer).toMatchObject({ to: projectRoomId('proj-a'), why: 'arrive' })
   })
 })
 
 describe('boss movement between physical office-layout rooms', () => {
-  const laneId = worklaneRoomId('lane-a')
-  const lanes = [{ id: 'lane-a', order: 1, isFocused: false, room: 'Design', paneCount: 1 }]
-  const catalog = buildRoomCatalog(lanes)
+  const projRoom = projectRoomId('proj-a')
+  const projects = [testProj('proj-a', 1, 'Design')]
+  const catalog = buildRoomCatalog(projects)
 
-  it('walks through the corridor, then sits at the reserved desk in the Worklane room', () => {
-    const e = env({ openRooms: new Set([...openRoomSet([], true), laneId]), roomCatalog: catalog })
-    const started = reduceOffice(emptyOffice(), { type: 'boss_go', room: laneId }, e).state
-    expect(started.meta[BOSS_ID]?.transfer).toMatchObject({ to: laneId, why: 'return', leg: 'to-door' })
+  it('walks through the corridor, then sits at the reserved desk in the project room', () => {
+    const e = env({ openRooms: new Set([...openRoomSet([], true), projRoom]), roomCatalog: catalog })
+    const started = reduceOffice(emptyOffice(), { type: 'boss_go', room: projRoom }, e).state
+    expect(started.meta[BOSS_ID]?.transfer).toMatchObject({ to: projRoom, why: 'return', leg: 'to-door' })
     const final = settle(started, e).state
-    expect(agent(final, BOSS_ID)).toMatchObject({ room: laneId, assignedRoom: laneId, assignedSpotId: 'spot-1', state: 'working' })
+    expect(agent(final, BOSS_ID)).toMatchObject({ room: projRoom, assignedRoom: projRoom, assignedSpotId: 'spot-1', state: 'working' })
     expect(agent(final, BOSS_ID)?.position).toEqual(agent(final, BOSS_ID)?.deskPosition)
     expect(final.meta[BOSS_ID]?.transfer).toBeUndefined()
   })
 
   it('does nothing on a repeat pick for the same physical room', () => {
-    const e = env({ openRooms: new Set([...openRoomSet([], true), laneId]), roomCatalog: catalog })
-    const started = reduceOffice(emptyOffice(), { type: 'boss_go', room: laneId }, e).state
-    expect(reduceOffice(started, { type: 'boss_go', room: laneId }, e).state).toBe(started)
+    const e = env({ openRooms: new Set([...openRoomSet([], true), projRoom]), roomCatalog: catalog })
+    const started = reduceOffice(emptyOffice(), { type: 'boss_go', room: projRoom }, e).state
+    expect(reduceOffice(started, { type: 'boss_go', room: projRoom }, e).state).toBe(started)
   })
 
-  it('returns from a shared room to the Worklane desk through the ordinary route', () => {
-    const e = env({ openRooms: new Set([...openRoomSet([], true), laneId]), roomCatalog: catalog })
+  it('returns from a shared room to the project desk through the ordinary route', () => {
+    const e = env({ openRooms: new Set([...openRoomSet([], true), projRoom]), roomCatalog: catalog })
     const inKitchen = settle(reduceOffice(emptyOffice(), { type: 'boss_go', room: 'lunch-room' }, e).state, e).state
-    const returning = reduceOffice(inKitchen, { type: 'boss_go', room: laneId }, e).state
-    expect(returning.meta[BOSS_ID]?.transfer).toMatchObject({ to: laneId, why: 'return' })
-    expect(agent(settle(returning, e).state, BOSS_ID)).toMatchObject({ room: laneId, assignedRoom: laneId, assignedSpotId: 'spot-1' })
+    const returning = reduceOffice(inKitchen, { type: 'boss_go', room: projRoom }, e).state
+    expect(returning.meta[BOSS_ID]?.transfer).toMatchObject({ to: projRoom, why: 'return' })
+    expect(agent(settle(returning, e).state, BOSS_ID)).toMatchObject({ room: projRoom, assignedRoom: projRoom, assignedSpotId: 'spot-1' })
   })
 })
 
-describe('Worklane room lifecycle', () => {
-  it('reassigns agents home and routes them out before a closed room can be pruned', () => {
-    const laneId = worklaneRoomId('closed')
-    const catalog = buildRoomCatalog([{ id: 'closed', order: 1, isFocused: false, room: 'Old', paneCount: 1 }])
-    const e = env({ roomCatalog: catalog, openRooms: new Set([...openRoomSet([], true), laneId]) })
+describe('Project room lifecycle & persistent team members', () => {
+  it('syncs persistent members without duplicating a live session and keeps them alive on session_ended', () => {
+    const proj = {
+      ...testProj('team-proj', 1, 'Team'),
+      members: [
+        { id: 'm-lead', projectId: 'team-proj', name: 'Team Lead', role: 'team-lead', isDefaultLead: true, agent: 'agy', model: 'gemini-4-neon-high', sessionId: 's-lead', status: 'idle', hiredBy: 'system', createdAt: 1 },
+        { id: 'm-dev', projectId: 'team-proj', name: 'Dev', role: 'developer', isDefaultLead: false, agent: 'codex', model: 'default', assignedScope: 'web/src', status: 'idle', hiredBy: 'team-lead', createdAt: 2 },
+      ],
+    }
+    const e = env({ roomCatalog: buildRoomCatalog([proj]), openRooms: new Set([...openRoomSet([], true), projectRoomId(proj.id)]) })
+    // First sync spawns placeholders for both members
+    let state = reduceOffice(emptyOffice(), { type: 'projects_catalog', projects: [proj] }, e).state
+    expect(state.agents.filter(a => a.memberId === 'm-lead')).toHaveLength(1)
+    expect(state.agents.filter(a => a.memberId === 'm-dev')).toHaveLength(1)
+
+    // Now live session s-lead arrives; re-sync attaches memberId to main-s-lead and drops placeholder
+    state = reduceOffice(state, { type: 'session_started', sessionId: 's-lead', project: 'Team', projectId: 'team-proj' }, e).state
+    state = reduceOffice(state, { type: 'projects_catalog', projects: [proj] }, e).state
+    expect(state.agents.filter(a => a.memberId === 'm-lead')).toHaveLength(1)
+    expect(agent(state, mainId('s-lead'))).toMatchObject({ memberId: 'm-lead', isDefaultLead: true, role: 'team-lead' })
+    expect(agent(state, 'member-m-lead')).toBeUndefined()
+
+    // Ending the session keeps the persistent member idle instead of removing them
+    const ended = reduceOffice(state, { type: 'session_ended', sessionId: 's-lead', reason: 'exit' }, e)
+    expect(ended.effects).toEqual([])
+    expect(agent(ended.state, mainId('s-lead'))?.mainState).toBe('idle')
+
+    // Explicit member_dismissed walks the member out
+    const dismissed = reduceOffice(ended.state, { type: 'member_dismissed', projectId: 'team-proj', memberId: 'm-dev' }, e)
+    expect(agent(dismissed.state, 'member-m-dev')?.state).toBe('completed')
+
+    // Resetting default Team Lead detaches old main-<sid> and seats a fresh unbound lead slot
+    const resetProj = {
+      ...proj,
+      members: [{ ...proj.members[0], sessionId: undefined }],
+    }
+    const afterReset = reduceOffice(dismissed.state, { type: 'projects_catalog', projects: [resetProj] }, e)
+    expect(agent(afterReset.state, mainId('s-lead'))?.memberId).toBeUndefined()
+    expect(agent(afterReset.state, mainId('s-lead'))?.state).toBe('completed')
+    expect(agent(afterReset.state, 'member-m-lead')).toMatchObject({ memberId: 'm-lead', isDefaultLead: true })
+  })
+
+  it('reassigns non-member agents home and routes them out before a closed room can be pruned', () => {
+    const projRoom = projectRoomId('closed')
+    const catalog = buildRoomCatalog([testProj('closed', 1, 'Old')])
+    const e = env({ roomCatalog: catalog, openRooms: new Set([...openRoomSet([], true), projRoom]) })
     const worker = {
       ...createAgent({ id: 'closed-worker', name: 'Worker', role: 'developer', spot: MAIN_ROOM.agentSpots.find(s => s.id === 'spot-2')!, hiredAt: 1 }),
-      sessionId: 'closed-session', worklaneId: 'closed', room: laneId, assignedRoom: laneId,
+      sessionId: 'closed-session', projectId: 'closed', room: projRoom, assignedRoom: projRoom,
     }
     const state = initialOfficeState([worker], 1)
-    const moved = reduceOffice(state, { type: 'worklane_catalog', worklaneIds: [] }, e).state
-    expect(agent(moved, 'closed-worker')).toMatchObject({ worklaneId: undefined, assignedRoom: OFFICE_ROOM, room: laneId })
+    const moved = reduceOffice(state, { type: 'projects_sync', projects: [] }, e).state
+    expect(agent(moved, 'closed-worker')).toMatchObject({ projectId: undefined, assignedRoom: OFFICE_ROOM, room: projRoom })
     expect(moved.meta['closed-worker']?.transfer).toMatchObject({ to: OFFICE_ROOM, why: 'return' })
   })
 
-  it('assigns an existing session to its own Worklane room', () => {
-    const catalog = buildRoomCatalog([{ id: 'live', order: 1, isFocused: false, room: 'Live', paneCount: 1 }])
-    const laneId = worklaneRoomId('live')
-    const e = env({ roomCatalog: catalog, openRooms: new Set([...openRoomSet([], true), laneId]) })
-    const worker = { ...createAgent({ id: mainId('session'), name: 'Worker', role: 'developer', spot: MAIN_ROOM.agentSpots.find(s => s.id === 'spot-2')!, hiredAt: 1 }), sessionId: 'session' }
-    const moved = reduceOffice(initialOfficeState([worker], 1), { type: 'session_worklane', sessionId: 'session', worklaneId: 'live' }, e).state
-    expect(agent(moved, mainId('session'))).toMatchObject({ worklaneId: 'live', assignedRoom: laneId, room: OFFICE_ROOM })
-    expect(moved.meta[mainId('session')]?.transfer).toMatchObject({ to: laneId, why: 'return' })
-  })
-
-  it('seats a Worklane lobby waiter at a desk in that Worklane after one frees', () => {
-    const lane = { id: 'full', order: 1, isFocused: false, room: 'Full', paneCount: 1 }
-    const laneId = worklaneRoomId(lane.id)
-    const catalog = buildRoomCatalog([lane])
+  it('seats a project lobby waiter at a desk in that project after one frees', () => {
+    const proj = testProj('full', 1, 'Full')
+    const projRoom = projectRoomId(proj.id)
+    const catalog = buildRoomCatalog([proj])
     const computedRooms: (RoomId | undefined)[] = []
-    const e = env({ roomCatalog: catalog, openRooms: new Set([...openRoomSet([], true), laneId]), computePath: (_from, _to, room) => { computedRooms.push(room); return [] } })
-    const filled = getRoom(laneId, catalog).agentSpots.filter(spot => spot.type === 'desk' && spot.id !== 'spot-1')
+    const e = env({ roomCatalog: catalog, openRooms: new Set([...openRoomSet([], true), projRoom]), computePath: (_from, _to, room) => { computedRooms.push(room); return [] } })
+    const filled = getRoom(projRoom, catalog).agentSpots.filter(spot => spot.type === 'desk' && spot.id !== 'spot-1')
     const occupants = filled.map((seat, i) => ({
-      ...createAgent({ id: `lane-full-${i}`, name: `Lane ${i}`, role: 'debugger', spot: seat, hiredAt: 1 }),
-      state: 'working' as const, worklaneId: lane.id, room: laneId, assignedRoom: laneId,
+      ...createAgent({ id: `proj-full-${i}`, name: `Proj ${i}`, role: 'debugger', spot: seat, hiredAt: 1 }),
+      state: 'working' as const, projectId: proj.id, room: projRoom, assignedRoom: projRoom,
     }))
     let state = initialOfficeState([...emptyOffice().agents, ...occupants], 1)
-    state = reduceOffice(state, { type: 'agent_spawned', agent: { id: 'lane-waiter', name: 'Waiter', role: 'debugger', worklaneId: lane.id } }, e).state
-    expect(agent(state, 'lane-waiter')?.state).toBe('waiting')
+    state = reduceOffice(state, { type: 'agent_spawned', agent: { id: 'proj-waiter', name: 'Waiter', role: 'debugger', projectId: proj.id } }, e).state
+    expect(agent(state, 'proj-waiter')?.state).toBe('waiting')
     state = settle(state, e).state
     const freedId = occupants[0].id
     state = reduceOffice(state, { type: 'agent_completed', agentId: freedId }, e).state
     state = stepOffice(state, 1, e).state
-    expect(agent(state, 'lane-waiter')).toMatchObject({ state: 'walking-to-desk', room: laneId, assignedRoom: laneId, worklaneId: lane.id, assignedSpotId: occupants[0].assignedSpotId })
-    expect(computedRooms).toContain(laneId)
+    expect(agent(state, 'proj-waiter')).toMatchObject({ state: 'walking-to-desk', room: projRoom, assignedRoom: projRoom, projectId: proj.id, assignedSpotId: occupants[0].assignedSpotId })
+    expect(computedRooms).toContain(projRoom)
   })
 
-  it('lets an Office waiter use a freed Office desk while an earlier Worklane queue is full', () => {
-    const lane = { id: 'full', order: 1, isFocused: false, room: 'Full', paneCount: 1 }
-    const laneId = worklaneRoomId(lane.id)
-    const catalog = buildRoomCatalog([lane])
-    const e = env({ roomCatalog: catalog, openRooms: new Set([...openRoomSet([], true), laneId]) })
+  it('lets an Office waiter use a freed Office desk while an earlier project queue is full', () => {
+    const proj = testProj('full', 1, 'Full')
+    const projRoom = projectRoomId(proj.id)
+    const catalog = buildRoomCatalog([proj])
+    const e = env({ roomCatalog: catalog, openRooms: new Set([...openRoomSet([], true), projRoom]) })
     const office = fullOffice(8)
-    const filled = getRoom(laneId, catalog).agentSpots.filter(spot => spot.type === 'desk' && spot.id !== 'spot-1')
+    const filled = getRoom(projRoom, catalog).agentSpots.filter(spot => spot.type === 'desk' && spot.id !== 'spot-1')
     const occupants = filled.map((seat, i) => ({
-      ...createAgent({ id: `lane-full-${i}`, name: `Lane ${i}`, role: 'debugger', spot: seat, hiredAt: 1 }),
-      state: 'working' as const, worklaneId: lane.id, room: laneId, assignedRoom: laneId,
+      ...createAgent({ id: `proj-full-${i}`, name: `Proj ${i}`, role: 'debugger', spot: seat, hiredAt: 1 }),
+      state: 'working' as const, projectId: proj.id, room: projRoom, assignedRoom: projRoom,
     }))
     let state = initialOfficeState([...office.agents, ...occupants], 1)
-    state = reduceOffice(state, { type: 'agent_spawned', agent: { id: 'lane-waiter', name: 'Lane Waiter', role: 'debugger', worklaneId: lane.id } }, e).state
+    state = reduceOffice(state, { type: 'agent_spawned', agent: { id: 'proj-waiter', name: 'Proj Waiter', role: 'debugger', projectId: proj.id } }, e).state
     state = reduceOffice(state, spawn('office-waiter'), e).state
-    expect(state.lobby).toEqual(['lane-waiter', 'office-waiter'])
+    expect(state.lobby).toEqual(['proj-waiter', 'office-waiter'])
     state = settle(state, e).state
     state = reduceOffice(state, { type: 'agent_completed', agentId: 'w1' }, e).state
     state = stepOffice(state, 1, e).state
-    expect(agent(state, 'lane-waiter')?.state).toBe('waiting')
+    expect(agent(state, 'proj-waiter')?.state).toBe('waiting')
     expect(agent(state, 'office-waiter')).toMatchObject({ state: 'walking-to-desk', assignedRoom: OFFICE_ROOM })
-    expect(state.lobby).toEqual(['lane-waiter'])
+    expect(state.lobby).toEqual(['proj-waiter'])
   })
 })
 
@@ -974,20 +1006,20 @@ describe('one Claude per session', () => {
     expect(agent(settled, mainId('s3'))!.state).toBe('idle')
   })
 
-  it('snapshot refreshes Worklane for the whole session without replacing a subagent model', () => {
+  it('snapshot refreshes projectId for the whole session without replacing a subagent model', () => {
     const office = sessionOffice(1)
     const withModels: OfficeState = { ...office, agents: office.agents.map(a => a.sessionId !== 's1' ? a : {
       ...a,
-      worklaneId: 'lane-old',
+      projectId: 'proj-old',
       model: a.id === mainId('s1') ? 'claude-old' : 'worker-model',
     }) }
     const { state } = reduceOffice(withModels, {
       type: 'snapshot',
       activeAgents: [{ id: 'w1', name: 'w1', role: 'debugger', state: 'working', sessionId: 's1' }],
-      sessions: [{ id: 's1', project: 'new-project', model: 'claude-new', worklaneId: 'lane-new', state: 'active', hooked: true }],
+      sessions: [{ id: 's1', project: 'new-project', model: 'claude-new', projectId: 'proj-new', state: 'active', hooked: true }],
     }, env())
-    expect(agent(state, mainId('s1'))).toMatchObject({ worklaneId: 'lane-new', project: 'new-project', model: 'claude-new' })
-    expect(agent(state, 'w1')).toMatchObject({ worklaneId: 'lane-new', model: 'worker-model' })
+    expect(agent(state, mainId('s1'))).toMatchObject({ projectId: 'proj-new', project: 'new-project', model: 'claude-new' })
+    expect(agent(state, 'w1')).toMatchObject({ projectId: 'proj-new', model: 'worker-model' })
   })
 
   it('a snapshot without a session list leaves the Claudes alone (older server)', () => {
@@ -1157,20 +1189,20 @@ describe('sessions without hooks (the registry roster)', () => {
     expect(later.agents).toHaveLength(e.state.agents.length)
   })
 
-  it('session_registry updates Worklane for all session agents and main metadata only for Claude', () => {
+  it('session_registry updates projectId for all session agents and main metadata only for Claude', () => {
     const office = sessionOffice(1)
     const withModels: OfficeState = { ...office, agents: office.agents.map(a => a.sessionId !== 's1' ? a : {
       ...a,
-      worklaneId: 'lane-old',
+      projectId: 'proj-old',
       model: a.id === mainId('s1') ? 'claude-old' : 'worker-model',
       project: a.id === mainId('s1') ? 'old-project' : 'worker-project',
     }) }
     const { state } = reduceOffice(withModels, {
-      type: 'session_registry', sessionId: 's1', worklaneId: 'lane-new', model: 'claude-new', project: 'new-project',
+      type: 'session_registry', sessionId: 's1', projectId: 'proj-new', model: 'claude-new', project: 'new-project',
       hooked: true, registry: { pid: 4242, status: 'idle' },
     }, env())
-    expect(agent(state, mainId('s1'))).toMatchObject({ worklaneId: 'lane-new', project: 'new-project', model: 'claude-new' })
-    expect(agent(state, 'w1')).toMatchObject({ worklaneId: 'lane-new', project: 'worker-project', model: 'worker-model' })
+    expect(agent(state, mainId('s1'))).toMatchObject({ projectId: 'proj-new', project: 'new-project', model: 'claude-new' })
+    expect(agent(state, 'w1')).toMatchObject({ projectId: 'proj-new', project: 'worker-project', model: 'worker-model' })
   })
 })
 

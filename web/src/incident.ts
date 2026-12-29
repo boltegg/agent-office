@@ -575,6 +575,15 @@ export function pinIncidentFromUrl() {
   dispatchIncident({ type: 'pin', at: Date.now() })
 }
 
+/** Silently clear an active incident without posting chat lines or playing the alarm. */
+export function clearIncident() {
+  if (state.pinned || (state.variant === 'none' && state.failures.length === 0 && state.red.length === 0)) return
+  state = createIncidentState()
+  persist()
+  syncTicker()
+  emit()
+}
+
 export function subscribeIncident(fn: () => void): () => void {
   listeners.add(fn)
   return () => listeners.delete(fn)

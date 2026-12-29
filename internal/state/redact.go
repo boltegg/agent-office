@@ -15,12 +15,7 @@ func RedactForReadOnly(payload any) any {
 		return nil
 	}
 	typ, _ := m["type"].(string)
-	delete(m, "officeHired")
 	switch typ {
-	case "worklanes":
-		return nil
-	case "session_worklane":
-		delete(m, "worklaneId")
 	case "session_prompt", "session_thought", "session_turn_end":
 		delete(m, "text")
 		delete(m, "messageId")
@@ -47,21 +42,30 @@ func RedactForReadOnly(payload any) any {
 		redactMainMap(m)
 	case "snapshot":
 		delete(m, "uiToken")
-		delete(m, "worklanes")
-		if sessions, ok := m["sessions"].([]any); ok {
-			for _, item := range sessions {
-				if session, ok := item.(map[string]any); ok {
-					delete(session, "officeHired")
-					delete(session, "worklaneId")
-				}
-			}
-		}
+		redactProjectsList(m)
+		redactMainMap(m)
+	case "projects_catalog":
+		redactProjectsList(m)
 		redactMainMap(m)
 	default:
 		redactMainMap(m)
 	}
-	delete(m, "worklaneId")
 	return m
+}
+
+func redactProjectsList(m map[string]any) {
+	list, ok := m["projects"].([]any)
+	if !ok {
+		return
+	}
+	for _, item := range list {
+		proj, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		delete(proj, "cwd")
+		delete(proj, "tasks")
+	}
 }
 
 func redactMainMap(m map[string]any) {

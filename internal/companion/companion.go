@@ -7,18 +7,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/alexpalyan/agent-office/internal/agy"
 	"github.com/alexpalyan/agent-office/internal/auth"
-	"github.com/alexpalyan/agent-office/internal/control"
 	"github.com/alexpalyan/agent-office/internal/state"
-	"github.com/alexpalyan/agent-office/internal/stateclient"
 	"github.com/alexpalyan/agent-office/internal/transcript"
-	"github.com/alexpalyan/agent-office/internal/zentty"
 	"github.com/coder/websocket"
 )
 
@@ -65,6 +61,7 @@ func NewRunner(cfg Config) *Runner {
 			cfg.TranscriptRoots = append(cfg.TranscriptRoots,
 				filepath.Join(cfg.HomeDir, ".codex", "sessions"),
 				filepath.Join(cfg.HomeDir, ".gemini", "antigravity-cli", "brain"),
+				filepath.Join(cfg.HomeDir, ".gemini", "antigravity", "brain"),
 			)
 		}
 	}
@@ -132,12 +129,6 @@ func (r *Runner) runOnce(ctx context.Context) error {
 		}
 		return errors.New("client config unavailable")
 	}
-	paneClient, paneErr := stateclient.New(r.cfg.HomeDir, 0)
-	if paneErr != nil {
-		return paneErr
-	}
-	zentty.SetPaneSource(paneClient.PaneSource())
-	defer zentty.SetPaneSource(nil)
 	dialCtx, cancelDial := context.WithTimeout(ctx, 5*time.Second)
 	defer cancelDial()
 
@@ -204,9 +195,6 @@ func (r *Runner) runOnce(ctx context.Context) error {
 	if r.cfg.AgyPresenceDir != "" {
 		go r.presenceLoop(connCtx)
 	}
-	if r.cfg.HomeDir != "" {
-		go r.zenttyPanesLoop(connCtx, paneClient)
-	}
 
 	go func() {
 		for {
@@ -228,52 +216,6 @@ func (r *Runner) runOnce(ctx context.Context) error {
 			return err
 		}
 		r.handleServerMessage(data)
-	}
-}
-
-func (r *Runner) zenttyPanesLoop(ctx context.Context, client *stateclient.Client) {
-	ticker := time.NewTicker(10 * time.Second)
-	defer ticker.Stop()
-	var previous string
-	sent := false
-	for {
-		if client == nil {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				continue
-			}
-		}
-		panes, err := client.ListPanes("", "")
-		if err != nil {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				continue
-			}
-		}
-		records := make([]zentty.PaneRecord, 0, len(panes))
-		for _, pane := range panes {
-			records = append(records, stateclient.PaneRecord(pane))
-		}
-		live := zentty.LivePanesFromRecords(ctx, records)
-		ids := make([]string, 0, len(live))
-		for id := range live {
-			ids = append(ids, id)
-		}
-		sort.Strings(ids)
-		key := strings.Join(ids, "\n")
-		if !sent || key != previous {
-			r.enqueue(map[string]any{"type": "zentty_panes", "sessionIds": ids})
-			previous, sent = key, true
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
 	}
 }
 
@@ -377,34 +319,13 @@ func (r *Runner) handleServerMessage(data []byte) {
 		return
 	}
 	if msg.Type == "deliver_prompt" || msg.Type == "interrupt" || msg.Type == "steer_codex" {
-		go func() {
-			result := control.Result{Reason: "bad-session"}
-			if strings.Contains(msg.SessionID, "/") {
-				result = control.Result{Reason: "bad-session"}
-			} else if msg.Type == "interrupt" && msg.Tool != "claude" && msg.Tool != "codex" && msg.Tool != "antigravity" {
-				result = control.Result{Reason: "unsupported-tool"}
-			} else if (msg.Type == "deliver_prompt" && msg.Tool != "codex" && msg.Tool != "antigravity") || (msg.Type == "steer_codex" && msg.Tool != "codex") {
-				result = control.Result{Reason: "unsupported-tool"}
-			} else {
-				request := control.Request{SessionID: msg.SessionID, Tool: msg.Tool, Text: msg.Text, AfterInterrupt: msg.AfterInterrupt, SessionState: msg.SessionState, NeedsYouKind: msg.NeedsYouKind, LastTurnEndAt: msg.LastTurnEndAt}
-				if msg.Type == "steer_codex" {
-					result = control.SteerCodexDuringTurn(context.Background(), msg.SessionID, msg.Text)
-				} else if msg.Type == "interrupt" {
-					result = control.Interrupt(context.Background(), request)
-				} else {
-					request := control.Request{SessionID: msg.SessionID, Tool: msg.Tool, Text: msg.Text, AfterInterrupt: msg.AfterInterrupt, SessionState: msg.SessionState, NeedsYouKind: msg.NeedsYouKind, LastTurnEndAt: msg.LastTurnEndAt}
-					result = control.Deliver(context.Background(), request)
-				}
-			}
-			responseType := "deliver_result"
-			if msg.Type == "interrupt" || msg.Type == "steer_codex" {
-				responseType = "interrupt_result"
-			}
-			if msg.Type == "steer_codex" {
-				responseType = "steer_result"
-			}
-			r.enqueue(map[string]any{"type": responseType, "requestId": msg.RequestID, "ok": result.OK, "reason": result.Reason})
-		}()
+		responseType := "deliver_result"
+		if msg.Type == "interrupt" {
+			responseType = "interrupt_result"
+		} else if msg.Type == "steer_codex" {
+			responseType = "steer_result"
+		}
+		r.enqueue(map[string]any{"type": responseType, "requestId": msg.RequestID, "ok": false, "reason": "zentty-removed"})
 		return
 	}
 	if msg.Type == "async_questions_request" {

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { hireAgent, loadHireOptions, type HireOptions } from '../hire'
+import { hireTeamMember, loadHireOptions, type HireOptions } from '../hire'
 import { useT } from '../i18n'
 import '../styles/hire-dialog.css'
 
@@ -13,12 +13,19 @@ export default function HireDialog({ options, onClose, onHired, onOptionsUpdate 
   const dialogRef = useRef<HTMLDivElement>(null)
   const onCloseRef = useRef(onClose)
   const onOptionsUpdateRef = useRef(onOptionsUpdate)
-  const pollStartedAtRef = useRef<{ worklaneId: string; at: number } | null>(null)
-  const [agentID, setAgentID] = useState(options.agents[0]?.id ?? '')
-  const [modelID, setModelID] = useState(options.agents[0]?.models[0]?.id ?? 'default')
-  const initialModel = options.agents[0]?.models[0]
-  const [effort, setEffort] = useState(initialModel?.efforts?.includes('default') ? 'default' : initialModel?.defaultEffort ?? initialModel?.efforts?.[0] ?? '')
+  const pollStartedAtRef = useRef<{ projectId: string; at: number } | null>(null)
+  const defaultAgentId = options.defaultAgent && options.agents.some(a => a.id === options.defaultAgent)
+    ? options.defaultAgent
+    : (options.agents[0]?.id ?? '')
+  const [agentID, setAgentID] = useState(defaultAgentId)
+  const initialAgent = options.agents.find(a => a.id === defaultAgentId) ?? options.agents[0]
+  const initialModelId = options.defaultModel && initialAgent?.models.some(m => m.id === options.defaultModel)
+    ? options.defaultModel
+    : (initialAgent?.models[0]?.id ?? 'default')
+  const [modelID, setModelID] = useState(initialModelId)
   const [roleID, setRoleID] = useState(options.roles.find(role => role.id === 'developer')?.id ?? options.roles[0]?.id ?? '')
+  const [name, setName] = useState('')
+  const [scope, setScope] = useState('')
   const [task, setTask] = useState('')
   const [busy, setBusy] = useState(false)
   const busyRef = useRef(busy)
@@ -27,17 +34,13 @@ export default function HireDialog({ options, onClose, onHired, onOptionsUpdate 
   const selectedAgent = options.agents.find(agent => agent.id === agentID) ?? options.agents[0]
   const selectedAgentID = selectedAgent?.id ?? ''
   const selectedModels = selectedAgent?.models ?? []
-  const modelChoices = selectedModels
-  const selectedModel = modelChoices.find(model => model.id === modelID) ?? modelChoices[0]
+  const selectedModel = selectedModels.find(model => model.id === modelID) ?? selectedModels[0]
   const selectedModelID = selectedModel?.id ?? 'default'
-  const effortChoices = selectedModel?.efforts ?? []
-
-  const defaultEffort = (model: HireOptions['agents'][number]['models'][number] | undefined) =>
-    model?.efforts?.includes('default') ? 'default' : model?.defaultEffort || model?.efforts?.[0] || ''
-  const selectedEffort = effortChoices.includes(effort) ? effort : defaultEffort(selectedModel)
   const selectedRoleID = options.roles.some(role => role.id === roleID)
     ? roleID
     : options.roles.find(role => role.id === 'developer')?.id ?? options.roles[0]?.id ?? ''
+  const occupiedScopes = options.occupiedDeveloperScopes ?? []
+  const scopeRequired = selectedRoleID === 'developer' && occupiedScopes.length > 0
 
   onCloseRef.current = onClose
   onOptionsUpdateRef.current = onOptionsUpdate
@@ -48,8 +51,6 @@ export default function HireDialog({ options, onClose, onHired, onOptionsUpdate 
     if (nextAgent?.id !== agentID) setAgentID(nextAgent?.id ?? '')
     const nextModel = nextAgent?.models.find(model => model.id === modelID) ?? nextAgent?.models[0]
     if ((nextModel?.id ?? 'default') !== modelID) setModelID(nextModel?.id ?? 'default')
-    const nextEffort = nextModel?.efforts?.includes(effort) ? effort : defaultEffort(nextModel)
-    if (nextEffort !== effort) setEffort(nextEffort)
     const nextRole = options.roles.find(role => role.id === roleID)
       ?? options.roles.find(role => role.id === 'developer')
       ?? options.roles[0]
@@ -57,13 +58,13 @@ export default function HireDialog({ options, onClose, onHired, onOptionsUpdate 
   }, [options])
 
   useEffect(() => {
-    const worklaneId = options.worklaneId
-    if (!options.modelsRefreshing || !worklaneId) {
+    const projectId = options.projectId
+    if (!options.modelsRefreshing || !projectId) {
       pollStartedAtRef.current = null
       return
     }
-    if (pollStartedAtRef.current?.worklaneId !== worklaneId) {
-      pollStartedAtRef.current = { worklaneId, at: Date.now() }
+    if (pollStartedAtRef.current?.projectId !== projectId) {
+      pollStartedAtRef.current = { projectId, at: Date.now() }
     }
     const deadline = pollStartedAtRef.current.at + 12_000
     let active = true
@@ -74,9 +75,9 @@ export default function HireDialog({ options, onClose, onHired, onOptionsUpdate 
       if (!active || remaining <= 0) return
       controller = new AbortController()
       try {
-        const fresh = await loadHireOptions(worklaneId, controller.signal)
+        const fresh = await loadHireOptions(projectId, controller.signal)
         if (!active || controller.signal.aborted) return
-        if (fresh.worklaneId === worklaneId) {
+        if (fresh.projectId === projectId) {
           onOptionsUpdateRef.current(fresh)
           if (!fresh.modelsRefreshing) {
             pollStartedAtRef.current = null
@@ -84,7 +85,7 @@ export default function HireDialog({ options, onClose, onHired, onOptionsUpdate 
           }
         }
       } catch {
-        // A transient refresh poll failure leaves the open dialog intact.
+        // Keep open dialog intact on transient refresh errors.
       }
       const nextDelay = Math.min(1500, deadline - Date.now())
       if (active && nextDelay > 0) timer = window.setTimeout(() => { void poll() }, nextDelay)
@@ -95,7 +96,7 @@ export default function HireDialog({ options, onClose, onHired, onOptionsUpdate 
       if (timer !== undefined) window.clearTimeout(timer)
       controller?.abort()
     }
-  }, [options.modelsRefreshing, options.worklaneId])
+  }, [options.modelsRefreshing, options.projectId])
 
   useEffect(() => {
     dialogRef.current?.querySelector<HTMLElement>('select')?.focus()
@@ -116,32 +117,43 @@ export default function HireDialog({ options, onClose, onHired, onOptionsUpdate 
   const changeAgent = (id: string) => {
     setAgentID(id)
     const next = options.agents.find(agent => agent.id === id)
-    const nextModel = next?.models[0]
-    setModelID(nextModel?.id ?? 'default')
-    setEffort(defaultEffort(nextModel))
-  }
-
-  const changeModel = (id: string) => {
-    setModelID(id)
-    setEffort(defaultEffort(selectedModels.find(model => model.id === id)))
+    setModelID(next?.models[0]?.id ?? 'default')
   }
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault()
     if (!selectedAgent || !selectedRoleID || busyRef.current) return
+    if (scopeRequired && !scope.trim()) {
+      setError(tr('ui.hire.errors.scope-required'))
+      return
+    }
     busyRef.current = true
     setBusy(true)
     setError('')
     try {
-      if (!options.worklaneId) throw new Error('worklane-closed')
-      await hireAgent({ agent: selectedAgent.id, model: selectedModelID, effort: selectedEffort, role: selectedRoleID, task, worklaneId: options.worklaneId })
+      if (!options.projectId) throw new Error('project-not-found')
+      await hireTeamMember(options.projectId, {
+        role: selectedRoleID,
+        name: name.trim() || undefined,
+        agent: selectedAgent.id,
+        model: selectedModelID,
+        scope: scope.trim() || undefined,
+        task: task.trim() || undefined,
+      })
       onHired()
     } catch (err) {
-      const reason = err instanceof Error ? err.message : 'launch-failed'
-      setError(tr(`ui.hire.errors.${reason}`) === `ui.hire.errors.${reason}` ? tr('ui.hire.errors.generic') : tr(`ui.hire.errors.${reason}`))
+      const reason = err instanceof Error ? err.message : 'hire-failed'
+      const translated = tr(`ui.hire.errors.${reason}`)
+      setError(translated === `ui.hire.errors.${reason}` ? reason : translated)
       busyRef.current = false
       setBusy(false)
     }
+  }
+
+  const roleLabel = (id: string, fallback: string) => {
+    const key = `ui.hire.roles.${id}`
+    const translated = tr(key)
+    return translated === key ? fallback : translated
   }
 
   const shortcutHint = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform)
@@ -159,7 +171,7 @@ export default function HireDialog({ options, onClose, onHired, onOptionsUpdate 
           <div className="sp-section-title">{tr('ui.hire.section.room')}</div>
           <div className="sp-row">
             <span className="sp-label">{tr('ui.hire.room')}</span>
-            <span className="sp-note hire-room-note" title={options.room}>{options.room || '—'}</span>
+            <span className="sp-note hire-room-note" title={options.projectName}>{options.projectName || '—'}</span>
           </div>
           <div className="sp-row">
             <span className="sp-label">{tr('ui.hire.folder')}</span>
@@ -169,33 +181,54 @@ export default function HireDialog({ options, onClose, onHired, onOptionsUpdate 
         <section className="sp-section" aria-label={tr('ui.hire.section.agent')}>
           <div className="sp-section-title">{tr('ui.hire.section.agent')}</div>
           <label className="sp-row">
-            <span className="sp-label">{tr('ui.hire.agent')}</span>
-            <select className="sp-select" value={selectedAgentID} onChange={event => changeAgent(event.target.value)} required>
-              {options.agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
-            </select>
-          </label>
-          <label className="sp-row">
-            <span className="sp-label">{tr('ui.hire.model')}</span>
-            <select className="sp-select hire-model-select" value={selectedModelID} onChange={event => changeModel(event.target.value)} required>
-              {modelChoices.map(model => <option key={model.id} value={model.id}>{model.name}</option>)}
-            </select>
-          </label>
-          {effortChoices.length > 0 && <label className="sp-row">
-            <span className="sp-label">{tr('ui.hire.reasoning')}</span>
-            <select className="sp-select" value={selectedEffort} onChange={event => setEffort(event.target.value)} required>
-              {effortChoices.map(level => <option key={level} value={level}>
-                {level === 'default'
-                  ? (selectedModel?.defaultEffort && selectedModel.defaultEffort !== 'default'
-                    ? tr('ui.hire.reasoningDefaultWithLevel').replace('{level}', selectedModel.defaultEffort)
-                    : tr('ui.hire.reasoningDefault'))
-                  : level}
-              </option>)}
-            </select>
-          </label>}
-          <label className="sp-row">
             <span className="sp-label">{tr('ui.hire.role')}</span>
             <select className="sp-select" value={selectedRoleID} onChange={event => setRoleID(event.target.value)} required>
-              {options.roles.map(role => <option key={role.id} value={role.id}>{role.name}</option>)}
+              {options.roles.map(role => <option key={role.id} value={role.id}>{roleLabel(role.id, role.name)}</option>)}
+            </select>
+          </label>
+          {selectedRoleID === 'developer' && (
+            <label className="sp-row">
+              <span className="sp-label">{tr('ui.hire.scope')}{scopeRequired ? ' *' : ''}</span>
+              <input
+                type="text"
+                className="sp-select"
+                value={scope}
+                onChange={event => setScope(event.target.value)}
+                placeholder={tr('ui.hire.scopePlaceholder')}
+                required={scopeRequired}
+              />
+            </label>
+          )}
+          {selectedRoleID === 'developer' && occupiedScopes.length > 0 && (
+            <div className="sp-note">{tr('ui.hire.occupiedScopes', { scopes: occupiedScopes.join(', ') })}</div>
+          )}
+          <label className="sp-row">
+            <span className="sp-label">{tr('ui.hire.name')}</span>
+            <input
+              type="text"
+              className="sp-select"
+              value={name}
+              onChange={event => setName(event.target.value)}
+              placeholder={tr('ui.hire.namePlaceholder')}
+            />
+          </label>
+          <label className="sp-row">
+            <span className="sp-label">{tr('ui.hire.agent')}</span>
+            <select className="sp-select" value={selectedAgentID} onChange={event => changeAgent(event.target.value)} required>
+              {options.agents.map(agent => (
+                <option key={agent.id} value={agent.id}>
+                  {agent.name}{agent.available === false ? ` (${tr('ui.hire.cliMissingShort')})` : ''}
+                </option>
+              ))}
+            </select>
+          </label>
+          {selectedAgent && selectedAgent.available === false && (
+            <p className="hire-error" role="status">{tr('ui.hire.cliMissing', { agent: selectedAgent.name })}</p>
+          )}
+          <label className="sp-row">
+            <span className="sp-label">{tr('ui.hire.model')}</span>
+            <select className="sp-select hire-model-select" value={selectedModelID} onChange={event => setModelID(event.target.value)} required>
+              {selectedModels.map(model => <option key={model.id} value={model.id}>{model.name}</option>)}
             </select>
           </label>
           <label className="hire-task">
@@ -218,7 +251,7 @@ export default function HireDialog({ options, onClose, onHired, onOptionsUpdate 
         {error && <p className="hire-error" role="alert">{error}</p>}
         <footer className="hire-actions">
           <button type="button" onClick={onClose} disabled={busy}>{tr('ui.hire.cancel')}</button>
-          <button type="submit" className="on" disabled={busy || !selectedAgent || !roleID}>
+          <button type="submit" className="on" disabled={busy || !selectedAgent || !selectedRoleID}>
             {busy ? tr('ui.hire.starting') : <>{tr('ui.hire.submit')}<kbd className="hire-shortcut" aria-hidden="true">{shortcutHint}</kbd></>}
           </button>
         </footer>

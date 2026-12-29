@@ -16,7 +16,7 @@
 import { Application, Container, Graphics, Sprite, Text } from 'pixi.js'
 import type { FurnitureItem, RoomId } from '../rooms'
 import type { RoomCatalog } from '../roomCatalog'
-import { getRoom, worklaneRoomId } from '../roomCatalog'
+import { getRoom, projectRoomId } from '../roomCatalog'
 import { DRAWN_ROOMS, roomArt } from '../roomAccess'
 import { getRoomImage } from '../officeArt'
 import type { DeskScreen } from '../screens'
@@ -103,6 +103,9 @@ export class OfficeScene {
   private viewW = 756
   private viewH = 564
   private accessibilityOverlayObserver: MutationObserver | null = null
+  private onVisibilityChange = () => this.syncTickerPower()
+  private onWindowFocus = () => this.syncTickerPower()
+  private onWindowBlur = () => this.syncTickerPower()
 
   private furniture: FurnitureLayer
   private characters: CharacterLayer
@@ -193,7 +196,8 @@ export class OfficeScene {
       height: this.viewH,
       backgroundAlpha: 0,
       antialias: false,
-      resolution: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+      resolution: typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 1.5) : 1,
+      powerPreference: 'low-power',
       autoDensity: true,
     })
 
@@ -231,6 +235,29 @@ export class OfficeScene {
       this.elapsedSec += ticker.deltaMS / 1000
       this.tickFrame()
     })
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.onVisibilityChange)
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', this.onWindowFocus)
+      window.addEventListener('blur', this.onWindowBlur)
+    }
+    this.syncTickerPower()
+  }
+
+  private syncTickerPower(): void {
+    if (!this.initialized || this.destroyedFlag) return
+    const FOCUS_FPS = 30
+    const BLUR_FPS = 12
+    if (typeof document !== 'undefined' && document.hidden) {
+      this.app.ticker.stop()
+      return
+    }
+    this.app.ticker.minFPS = 10
+    this.app.ticker.maxFPS = (typeof document !== 'undefined' && !document.hasFocus()) ? BLUR_FPS : FOCUS_FPS
+    if (!this.app.ticker.started) {
+      this.app.ticker.start()
+    }
   }
 
   resize(width: number, height: number): void {
@@ -264,6 +291,13 @@ export class OfficeScene {
 
   destroy(): void {
     this.destroyedFlag = true
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onVisibilityChange)
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('focus', this.onWindowFocus)
+      window.removeEventListener('blur', this.onWindowBlur)
+    }
     this.accessibilityOverlayObserver?.disconnect()
     this.accessibilityOverlayObserver = null
     if (this.initialized) {
@@ -299,10 +333,10 @@ export class OfficeScene {
 
     this.taskBoard.visible = p.officeInView
     if (p.officeInView) {
-      const laneId = getRoom(p.viewRoom, p.roomCatalog).worklaneId
-      const sessionIds = new Set(p.sessions.filter(session => laneId
-        ? session.worklaneId === laneId
-        : p.viewRoom === 'main-office' && (!session.worklaneId || !p.roomCatalog.has(worklaneRoomId(session.worklaneId)))).map(session => session.id))
+      const projectId = getRoom(p.viewRoom, p.roomCatalog).projectId
+      const sessionIds = new Set(p.sessions.filter(session => projectId
+        ? session.projectId === projectId
+        : p.viewRoom === 'main-office' && (!session.projectId || !p.roomCatalog.has(projectRoomId(session.projectId)))).map(session => session.id))
       const boards = p.taskBoards.boards.filter(board => sessionIds.has(board.sessionId))
       const keys = new Set(boards.map(board => board.boardId || board.sessionId))
       const projected = {

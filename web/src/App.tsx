@@ -10,7 +10,8 @@ import { isMainAgent } from './mainState'
 import PixiStage from './components/PixiStage'
 import { DESK_GEOMETRY, deskScreens, previewScreens, SPOT_DESK, type DeskScreen } from './screens'
 import HireDialog from './components/HireDialog'
-import { loadHireOptions, type HireOptions } from './hire'
+import CreateProjectDialog from './components/CreateProjectDialog'
+import { assignProjectTask, loadHireOptions, type HireOptions } from './hire'
 import { currentlyHireableDeskIds, getHireEnabledDeskIds } from './hireDesks'
 import { filingOpen, printJob, tvMode, waterBusy, type LastSignal } from './roomLife'
 import SessionStrip from './components/SessionStrip'
@@ -21,9 +22,14 @@ import ErrorBoundary from './components/ErrorBoundary'
 import { getUiToken, isPermissionEvent, reducePermissions, setUiToken, type PermissionAction, type PermissionCardState } from './permissions'
 import StatusStrip from './components/StatusStrip'
 import SettingsPanel from './components/SettingsPanel'
-import { readSound, saveVolume, saveMuted, readAmbience, saveAmbience, readDayNightMode, saveDayNightMode, readShowToolCalls, saveShowToolCalls, type DayNightMode } from './settings'
+import {
+  readSound, saveVolume, saveMuted, readAmbience, saveAmbience,
+  readDayNightMode, saveDayNightMode, readShowToolCalls, saveShowToolCalls,
+  readIncidentsEnabled, saveIncidentsEnabled, readRandomEventsEnabled, saveRandomEventsEnabled,
+  type DayNightMode,
+} from './settings'
 import { t, useT } from './i18n'
-import { Agent, AGENT_CONFIGS, type WorklaneInfo } from './types'
+import { Agent, AGENT_CONFIGS, type ProjectInfo } from './types'
 import { getCurrentPhase, getPhaseLabel, type DayPhase } from './daylight'
 import { useAgentSocket } from './hooks/useAgentSocket'
 import { dispatchMeters } from './meters'
@@ -49,26 +55,26 @@ import { getInteraction, facingToward } from './interactions'
 import { adventCalendarState } from './adventCalendar'
 import {
   dispatchIncident, subscribeIncidentTransitions, incidentTransitionLines,
-  useVariant, getIncident, pinIncidentFromUrl, failureToolFromStatus, signalIncidentInput,
+  useVariant, getIncident, pinIncidentFromUrl, clearIncident, failureToolFromStatus, signalIncidentInput,
 } from './incident'
 import { dispatchTaskBoards } from './taskBoard'
 import RoomBackdrop from './components/RoomBackdrop'
 import RoomSwitcher from './components/RoomSwitcher'
 import { ROOMS, OFFICE_ROOM, findSpot, type RoomId } from './rooms'
-import { buildRoomCatalog, getRoom, isOfficeLayoutRoom, pruneRoomCatalog, worklaneRoomId, worklaneRoomName, type RoomCatalog } from './roomCatalog'
+import { buildRoomCatalog, getRoom, isOfficeLayoutRoom, pruneRoomCatalog, projectRoomId, type RoomCatalog } from './roomCatalog'
 import { DRAWN_ROOMS, openRoomSet, previewAllRooms, roomArt } from './roomAccess'
 import { roomOf, TRANSFER_MAX_MS } from './roomTransfer'
-import { switcherModel, viewableRoom, worklaneSelectionAfterCatalogChange } from './roomSwitcher'
+import { switcherModel, viewableRoom, projectSelectionAfterCatalogChange } from './roomSwitcher'
 import { startRoomsDemo } from './roomsDemo'
 
-function roomCatalogMatches(catalog: RoomCatalog, lanes: readonly WorklaneInfo[], occupied: ReadonlySet<RoomId>): boolean {
-  const active = new Set(lanes.map(lane => lane.id))
-  for (const lane of lanes) {
-    const room = catalog.get(worklaneRoomId(lane.id))
-    if (!room || room.worklaneId !== lane.id || room.name !== worklaneRoomName(lane.order) || room.description !== lane.room) return false
+function roomCatalogMatches(catalog: RoomCatalog, projects: readonly ProjectInfo[], occupied: ReadonlySet<RoomId>): boolean {
+  const active = new Set(projects.map(project => project.id))
+  for (const project of projects) {
+    const room = catalog.get(projectRoomId(project.id))
+    if (!room || room.projectId !== project.id || room.name !== project.name || room.description !== project.cwd) return false
   }
   for (const [id, room] of catalog) {
-    if (id.startsWith('worklane:') && !active.has(room.worklaneId ?? '') && !occupied.has(id)) return false
+    if (id.startsWith('project:') && !active.has(room.projectId ?? '') && !occupied.has(id)) return false
   }
   return true
 }
@@ -320,7 +326,7 @@ const App: React.FC = () => {
   const officeRef = useRef<OfficeState | null>(null)
   const roomCatalogRef = useRef<RoomCatalog>(new Map())
   const openRoomsRef = useRef<ReadonlySet<RoomId>>(OPEN_ROOMS)
-  const knownWorklaneIdsRef = useRef<string[]>([])
+  const knownProjectIdsRef = useRef<string[]>([])
   const displayOfficeRef = useRef<OfficeState | null>(null)
   // Live: the boss alone until the server names a session — each terminal
   // then gets its own Claude (officeReducer ensureClaude). ?sim / ?video have
@@ -330,17 +336,17 @@ const App: React.FC = () => {
   // Always officeRef.current.agents — for callbacks that only need the roster
   const agentsRef = useRef<Agent[]>(officeRef.current.agents)
 
-  const refreshRoomCatalog = useCallback((lanes: readonly WorklaneInfo[]) => {
+  const refreshRoomCatalog = useCallback((projects: readonly ProjectInfo[]) => {
     const current = officeRef.current
-    const built = buildRoomCatalog(lanes, roomCatalogRef.current)
-    const activeIds = new Set(lanes.map(lane => lane.id))
+    const built = buildRoomCatalog(projects, roomCatalogRef.current)
+    const activeIds = new Set(projects.map(project => project.id))
     const occupied = new Set<RoomId>()
     for (const agent of current?.agents ?? []) {
-      if (agent.room.startsWith('worklane:')) occupied.add(agent.room)
-      if (agent.assignedRoom.startsWith('worklane:')) occupied.add(agent.assignedRoom)
+      if (agent.room.startsWith('project:')) occupied.add(agent.room)
+      if (agent.assignedRoom.startsWith('project:')) occupied.add(agent.assignedRoom)
     }
     for (const item of Object.values(current?.meta ?? {})) {
-      if (item.transfer?.to.startsWith('worklane:')) occupied.add(item.transfer.to)
+      if (item.transfer?.to.startsWith('project:')) occupied.add(item.transfer.to)
     }
     roomCatalogRef.current = pruneRoomCatalog(built, activeIds, occupied)
   }, [])
@@ -709,7 +715,11 @@ const App: React.FC = () => {
   // (failures, random events, /incident relayed by the server, the 10 min timeout)
   const incidentIntroRef = useRef(false)
   useEffect(() => {
+    if (!incidentsEnabledRef.current && !getIncident().pinned) {
+      clearIncident()
+    }
     const unsubscribe = subscribeIncidentTransitions(t => {
+      if (!incidentsEnabledRef.current && !t.state.pinned) return
       // Why: the postmortem card follows the server's own all-clear line (which the
       // chat_message handler posts on a timeout), so give the scribe a beat to write it
       const delay = t.exited ? 600 : 0
@@ -797,6 +807,22 @@ const App: React.FC = () => {
     saveShowToolCalls(on)
   }, [])
 
+  const [incidentsEnabled, setIncidentsEnabled] = useState(() => readIncidentsEnabled())
+  const incidentsEnabledRef = useRef(incidentsEnabled)
+  const handleIncidentsChange = useCallback((on: boolean) => {
+    incidentsEnabledRef.current = on
+    setIncidentsEnabled(on)
+    saveIncidentsEnabled(on)
+    if (!on) clearIncident()
+  }, [])
+
+  const [randomEventsEnabled, setRandomEventsEnabled] = useState(() => readRandomEventsEnabled())
+  const handleRandomEventsChange = useCallback((on: boolean) => {
+    setRandomEventsEnabled(on)
+    saveRandomEventsEnabled(on)
+    if (!on) setFlickering(false)
+  }, [])
+
   const officeEnv = useCallback((): OfficeEnv => ({
     now: Date.now(), live: !isSimMode, showToolCalls: showToolCallsRef.current,
     computePath: (from, to, room) => computePath(from, to, room, roomCatalogRef.current), random: Math.random,
@@ -811,8 +837,8 @@ const App: React.FC = () => {
   const dispatchPermissions = useCallback((action: PermissionAction) => setPermissionCards(prev => reducePermissions(prev, action)), [])
 
   const handleEvent = useCallback((action: OfficeAction) => {
-    if ((action.type === 'snapshot' || action.type === 'worklanes') && Array.isArray(action.worklanes)) {
-      refreshRoomCatalog(action.worklanes)
+    if ((action.type === 'snapshot' || action.type === 'projects_catalog') && Array.isArray(action.projects)) {
+      refreshRoomCatalog(action.projects)
     }
     // permission_request / _extended / _resolved are the cards' alone; the
     // snapshot also hands over the UI token and the pending list, then goes
@@ -830,20 +856,26 @@ const App: React.FC = () => {
     // /incident + /all-clear relayed by the server. A signal then goes on to
     // the office reducer for its scene and chat line.
     if (action.type === 'agent_working' && action.failed) {
-      const failedAgent = action.agentId ? agentsRef.current.find(a => a.id === action.agentId) : undefined
-      dispatchIncident({
-        type: 'failure', at: Date.now(), tool: failureToolFromStatus(action.status),
-        agentId: failedAgent?.id, agentName: failedAgent?.name, sessionId: action.sessionId,
-      })
+      if (incidentsEnabledRef.current) {
+        const failedAgent = action.agentId ? agentsRef.current.find(a => a.id === action.agentId) : undefined
+        dispatchIncident({
+          type: 'failure', at: Date.now(), tool: failureToolFromStatus(action.status),
+          agentId: failedAgent?.id, agentName: failedAgent?.name, sessionId: action.sessionId,
+        })
+      }
     }
     if (action.type === 'signal') {
       setLastSignal({ kind: action.kind, at: Date.now() })
-      const worker = action.agentId ? agentsRef.current.find(a => a.id === action.agentId) : undefined
-      const input = signalIncidentInput(action, Date.now(), worker?.name)
-      if (input) dispatchIncident(input)
+      if (incidentsEnabledRef.current) {
+        const worker = action.agentId ? agentsRef.current.find(a => a.id === action.agentId) : undefined
+        const input = signalIncidentInput(action, Date.now(), worker?.name)
+        if (input) dispatchIncident(input)
+      }
     }
     if (action.type === 'variant_change') {
-      dispatchIncident({ type: 'command', at: Date.now(), cmd: action.variant === 'incident' ? 'incident' : 'all-clear', reason: 'remote' })
+      if (incidentsEnabledRef.current) {
+        dispatchIncident({ type: 'command', at: Date.now(), cmd: action.variant === 'incident' ? 'incident' : 'all-clear', reason: 'remote' })
+      }
       return
     }
     // Session meters and office-level plan usage share the status feed store.
@@ -868,43 +900,45 @@ const App: React.FC = () => {
   // WebSocket connection
   // ---------------------------------------------------------------------------
 
-  const { sessions, worklanes, trusted, connected, shareInteraction } = useAgentSocket({
+  const { sessions, projects, trusted, connected, shareInteraction } = useAgentSocket({
     onEvent: handleEvent,
     // Why same-origin on the phone too: the phone secret may only go back to the listener that served the page
     url: isViewerMode || isPhoneFull ? sameOriginWsUrl() : officeWsUrl(),
     disabled: isSimMode || (isPhoneFull && !phoneHasSecret),
   })
-  const worklaneCatalogKey = JSON.stringify(worklanes.map(lane => [lane.id, lane.order, lane.room]))
-  const activeWorklaneRoomIds = new Set<RoomId>(worklanes.map(lane => worklaneRoomId(lane.id)))
+  const projectCatalogKey = JSON.stringify(projects.map(project => [project.id, project.order, project.name, project.cwd]))
+  const activeProjectRoomIds = new Set<RoomId>(projects.map(project => projectRoomId(project.id)))
   const retiredRoomRefsKey = [...new Set([
     ...agents.flatMap(agent => [agent.room, agent.assignedRoom]),
     ...Object.values(officeRef.current?.meta ?? {}).map(item => item.transfer?.to).filter((room): room is RoomId => !!room),
-  ].filter(room => room.startsWith('worklane:') && !activeWorklaneRoomIds.has(room)))].sort().join('|')
+  ].filter(room => room.startsWith('project:') && !activeProjectRoomIds.has(room)))].sort().join('|')
   const nextRoomCatalog = useMemo(() => {
     const occupied = new Set<RoomId>()
     for (const agent of officeRef.current?.agents ?? []) {
-      if (agent.room.startsWith('worklane:')) occupied.add(agent.room)
-      if (agent.assignedRoom.startsWith('worklane:')) occupied.add(agent.assignedRoom)
+      if (agent.room.startsWith('project:')) occupied.add(agent.room)
+      if (agent.assignedRoom.startsWith('project:')) occupied.add(agent.assignedRoom)
     }
     for (const item of Object.values(officeRef.current?.meta ?? {})) {
-      if (item.transfer?.to.startsWith('worklane:')) occupied.add(item.transfer.to)
+      if (item.transfer?.to.startsWith('project:')) occupied.add(item.transfer.to)
     }
-    if (roomCatalogMatches(roomCatalogRef.current, worklanes, occupied)) return roomCatalogRef.current
-    const built = buildRoomCatalog(worklanes, roomCatalogRef.current)
-    const activeIds = new Set(worklanes.map(lane => lane.id))
+    if (roomCatalogMatches(roomCatalogRef.current, projects, occupied)) return roomCatalogRef.current
+    const built = buildRoomCatalog(projects, roomCatalogRef.current)
+    const activeIds = new Set(projects.map(project => project.id))
     return pruneRoomCatalog(built, activeIds, occupied)
-  }, [worklaneCatalogKey, retiredRoomRefsKey])
+  }, [projectCatalogKey, retiredRoomRefsKey])
   roomCatalogRef.current = nextRoomCatalog
-  openRoomsRef.current = new Set([...OPEN_ROOMS, ...worklanes.map(lane => worklaneRoomId(lane.id))])
+  openRoomsRef.current = new Set([...OPEN_ROOMS, ...projects.map(project => projectRoomId(project.id))])
   useEffect(() => {
-    const current = worklanes.map(lane => lane.id)
-    const previous = knownWorklaneIdsRef.current
-    if (previous.some(id => !current.includes(id))) handleEvent({ type: 'worklane_catalog', worklaneIds: current })
-    knownWorklaneIdsRef.current = current
-  }, [worklanes, handleEvent])
+    const current = projects.map(project => project.id)
+    const previous = knownProjectIdsRef.current
+    if (previous.some(id => !current.includes(id))) handleEvent({ type: 'projects_sync', projects })
+    knownProjectIdsRef.current = current
+  }, [projects, handleEvent])
   const [hireOptions, setHireOptions] = useState<HireOptions | null>(null)
   const [hireDialogOpen, setHireDialogOpen] = useState(false)
+  const [createProjectOpen, setCreateProjectOpen] = useState(false)
   const closeHireDialog = useCallback(() => setHireDialogOpen(false), [])
+  const closeCreateProject = useCallback(() => setCreateProjectOpen(false), [])
   const [hireNotice, setHireNotice] = useState(false)
   const [hireEnabledDeskIds, setHireEnabledDeskIds] = useState<ReadonlySet<string>>(new Set())
   useEffect(() => {
@@ -923,12 +957,12 @@ const App: React.FC = () => {
     })
     return () => { active = false }
   }, [trusted, uiTokenRevision])
-  const handleDeskClick = useCallback(async (worklaneId?: string | null) => {
-    if (!worklaneId) return
+  const handleDeskClick = useCallback(async (projectId?: string | null) => {
+    if (!projectId) return
     try {
-      const options = await loadHireOptions(worklaneId)
+      const options = await loadHireOptions(projectId)
       setHireOptions(options)
-      const occupied = new Set(officeRef.current?.agents.filter(agent => agent.worklaneId === worklaneId || agent.id === BOSS_ID).map(agent => agent.assignedSpotId).filter(Boolean) ?? [])
+      const occupied = new Set(officeRef.current?.agents.filter(agent => agent.projectId === projectId || agent.id === BOSS_ID).map(agent => agent.assignedSpotId).filter(Boolean) ?? [])
       const freeDeskIds = Object.entries(SPOT_DESK).filter(([spot]) => !occupied.has(spot)).map(([, desk]) => desk)
       setHireEnabledDeskIds(getHireEnabledDeskIds(options.available))
       if (options.available && freeDeskIds.length) setHireDialogOpen(true)
@@ -959,35 +993,38 @@ const App: React.FC = () => {
   // Rooms — the stage shows one room at a time (src/roomSwitcher.ts)
   // ---------------------------------------------------------------------------
 
-  // The office is the startup room. A Worklane becomes active only after the
+  // The office is the startup room. A project room becomes active when the
   // owner selects its square in the room switcher.
   const [pickedRoom, setPickedRoom] = useState<RoomId>(OFFICE_ROOM)
-  const [pickedWorklane, setPickedWorklane] = useState<string | null>(null)
+  const [pickedProject, setPickedProject] = useState<string | null>(null)
   useEffect(() => {
-    const next = worklaneSelectionAfterCatalogChange(pickedWorklane, worklanes.map(lane => lane.id))
-    if (next !== pickedWorklane) {
-      setPickedWorklane(next)
+    const next = projectSelectionAfterCatalogChange(pickedProject, projects.map(project => project.id))
+    if (next !== pickedProject) {
+      setPickedProject(next)
       setPickedRoom(OFFICE_ROOM)
       handleEvent({ type: 'boss_go', room: OFFICE_ROOM })
     }
-  }, [worklanes, pickedWorklane, handleEvent])
+  }, [projects, pickedProject, handleEvent])
   const viewRoom = viewableRoom(pickedRoom, openRoomsRef.current)
+  const viewProjectId = getRoom(viewRoom, roomCatalogRef.current).projectId ?? null
   const officeInView = isOfficeLayoutRoom(viewRoom, roomCatalogRef.current)
-  // Picking a room (the floor plan, a door in the picture) shows it at once,
-  // and the boss follows: he walks there through the doors and the corridor
-  // and turns up a moment later (officeReducer sendBoss); the office sends
-  // him back to his desk
   const pickRoom = useCallback((room: RoomId) => {
+    setPickedProject(room.startsWith('project:') ? (getRoom(room, roomCatalogRef.current).projectId ?? null) : null)
     setPickedRoom(room)
     handleEvent({ type: 'boss_go', room: viewableRoom(room, openRoomsRef.current) })
   }, [handleEvent])
-  const pickWorklane = useCallback((id: string | null) => {
-    const target = id ? worklaneRoomId(id) : OFFICE_ROOM
+  const pickProject = useCallback((id: string | null) => {
+    const target = id ? projectRoomId(id) : OFFICE_ROOM
     if (pickedRoom === target) return
-    setPickedWorklane(id)
+    setPickedProject(id)
     setPickedRoom(target)
     handleEvent({ type: 'boss_go', room: target })
   }, [handleEvent, pickedRoom])
+  const handleProjectCreated = useCallback((project: ProjectInfo) => {
+    setCreateProjectOpen(false)
+    refreshRoomCatalog([...projects, project])
+    pickProject(project.id)
+  }, [projects, refreshRoomCatalog, pickProject])
 
   // ?sim: MCP calls and a three-worker session, so the server room
   // and the meeting room have somebody in them too (src/roomsDemo.ts)
@@ -1360,11 +1397,23 @@ const App: React.FC = () => {
   // ---------------------------------------------------------------------------
 
   useEffect(() => {
-    let rafId: number
+    let rafId = 0
+    let stopped = false
     let lastTime = performance.now()
 
     function tick(now: number) {
-      const dt = Math.min((now - lastTime) / 16.67, 3)
+      if (stopped) return
+      if (document.hidden) {
+        rafId = 0
+        return
+      }
+      const elapsed = now - lastTime
+      // Cap step rate to ~30 Hz so 120 Hz ProMotion displays don't churn CPU.
+      if (elapsed < 30) {
+        rafId = requestAnimationFrame(tick)
+        return
+      }
+      const dt = Math.min(elapsed / 16.67, 3)
       lastTime = now
 
       // stepOffice only moves agents along their paths (plus arrival, breaks,
@@ -1377,8 +1426,25 @@ const App: React.FC = () => {
       rafId = requestAnimationFrame(tick)
     }
 
-    rafId = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(rafId)
+    function onVisibilityChange() {
+      if (document.hidden) {
+        if (rafId) {
+          cancelAnimationFrame(rafId)
+          rafId = 0
+        }
+      } else if (!stopped && !rafId) {
+        lastTime = performance.now()
+        rafId = requestAnimationFrame(tick)
+      }
+    }
+
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    if (!document.hidden) rafId = requestAnimationFrame(tick)
+    return () => {
+      stopped = true
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      if (rafId) cancelAnimationFrame(rafId)
+    }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -1387,6 +1453,10 @@ const App: React.FC = () => {
   // ---------------------------------------------------------------------------
 
   useEffect(() => {
+    if (!randomEventsEnabled) {
+      setFlickering(false)
+      return
+    }
     // Percentage-based target positions for each event type (matching room layout)
     const EVENT_TARGETS: Record<string, { x: number; y: number }> = {
       'fire-drill': { x: 67.5, y: 48.9 },
@@ -1406,7 +1476,9 @@ const App: React.FC = () => {
 
       // Incident mode: deploy-fail / who-broke-build start a 90 s mini-incident,
       // deploy-success ends one (the transition subscriber posts the chat lines)
-      dispatchIncident({ type: 'random-event', id: event.id, at: Date.now() })
+      if (incidentsEnabledRef.current) {
+        dispatchIncident({ type: 'random-event', id: event.id, at: Date.now() })
+      }
 
       // Why no sound: random events are office colour, not news (src/sounds.ts)
 
@@ -1489,7 +1561,7 @@ const App: React.FC = () => {
     let timerRef = scheduleNext()
     return () => clearTimeout(timerRef)
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [addMsg])
+  }, [addMsg, randomEventsEnabled])
 
   // ---------------------------------------------------------------------------
   // Ambient office bed (src/sounds.ts)
@@ -1547,18 +1619,22 @@ const App: React.FC = () => {
     const bossCfg = AGENT_CONFIGS[BOSS_ROLE] ?? AGENT_CONFIGS['default']
     addMsg(bossCfg.title, BOSS_ROLE, bossCfg.color, text)
     setAutoTypeText(undefined)
-    // Send to server so Claude can read it. ?sim / ?video scripts stay local:
-    // their scripted prompts must not reach chat.db or the AI watcher (C36).
-    // A viewer page has no chat input, and the LAN listener has no /chat.
     if (isSimMode || isViewerMode) return
     fetch(`${officeHttpBase()}/chat`, {
       method: 'POST',
-      // The UI token (never the file token on a POST): through an HTTPS proxy
-      // name, and on loopback so `@<session> <prompt>` may queue (src/officeAuth.ts)
       headers: { 'Content-Type': 'application/json', ...chatPostHeaders() },
       body: JSON.stringify({ sender: bossCfg.title, text }),
     }).catch(() => {})
-  }, [addMsg])
+    if (viewProjectId) {
+      const mentionMatch = text.match(/^@(\S+)\s+([\s\S]+)$/)
+      const to = mentionMatch ? mentionMatch[1] : ''
+      const taskText = mentionMatch ? mentionMatch[2] : text
+      void assignProjectTask(viewProjectId, { to, task: taskText }).catch(err => {
+        const msg = err instanceof Error ? err.message : 'task-failed'
+        addMsg('system', 'default', '#e74c3c', `⚠️ ${msg}`, true)
+      })
+    }
+  }, [addMsg, viewProjectId])
 
   // Reactions added in the UI stay local: POST /chat/react is an agent route
   // (bearer token) since the server hardening, and the browser has no token.
@@ -1577,8 +1653,7 @@ const App: React.FC = () => {
   const officeAgents = openRoomsRef.current.size > 1 ? agents.filter(a => roomOf(a) === viewRoom) : agents
   displayOfficeRef.current = officeRef.current ? { ...officeRef.current, agents } : null
   const occupiedHireSpots = new Set(officeAgents.map(agent => agent.assignedSpotId).filter((id): id is string => !!id))
-  const viewWorklaneId = getRoom(viewRoom, roomCatalogRef.current).worklaneId ?? null
-  const hireableDeskIds = viewWorklaneId ? currentlyHireableDeskIds(hireEnabledDeskIds, occupiedHireSpots) : new Set<string>()
+  const hireableDeskIds = viewProjectId ? currentlyHireableDeskIds(hireEnabledDeskIds, occupiedHireSpots) : new Set<string>()
   const deskScreensKey = JSON.stringify(previewScreens(PREVIEW_DESKS) ?? deskScreens(officeAgents, typingAgents))
   const deskScreenModes = useMemo(() => JSON.parse(deskScreensKey) as Record<string, DeskScreen>, [deskScreensKey])
   // The room's props (src/roomLife.ts): the filing cabinet opens while an agent reads files
@@ -1667,10 +1742,11 @@ const App: React.FC = () => {
             onCharacterClick={handleCharacterClick}
             onFurnitureClick={handleFurnitureClick}
             hireableDeskIds={hireableDeskIds}
-            onDeskClick={() => { void handleDeskClick(viewWorklaneId) }}
+            onDeskClick={() => { void handleDeskClick(viewProjectId) }}
             onDoorOpen={pickRoom}
           />
           {hireDialogOpen && hireOptions && <HireDialog options={hireOptions} onClose={closeHireDialog} onHired={handleHireSuccess} onOptionsUpdate={setHireOptions} />}
+          {createProjectOpen && <CreateProjectDialog onClose={closeCreateProject} onCreated={handleProjectCreated} />}
           {hireNotice && <div className="hire-notice" role="status">{t('ui.hire.success')}</div>}
         </div>
   )
@@ -1720,6 +1796,10 @@ const App: React.FC = () => {
             onAmbienceChange={handleAmbienceChange}
             showToolCalls={showToolCalls}
             onShowToolCallsChange={handleShowToolCallsChange}
+            incidentsEnabled={incidentsEnabled}
+            onIncidentsChange={handleIncidentsChange}
+            randomEventsEnabled={randomEventsEnabled}
+            onRandomEventsChange={handleRandomEventsChange}
             readOnly={readOnly}
             simMode={false}
           />
@@ -1776,6 +1856,10 @@ const App: React.FC = () => {
             onAmbienceChange={handleAmbienceChange}
             showToolCalls={showToolCalls}
             onShowToolCallsChange={handleShowToolCallsChange}
+            incidentsEnabled={incidentsEnabled}
+            onIncidentsChange={handleIncidentsChange}
+            randomEventsEnabled={randomEventsEnabled}
+            onRandomEventsChange={handleRandomEventsChange}
             readOnly={readOnly}
             simMode={isSimMode}
           />
@@ -1791,13 +1875,14 @@ const App: React.FC = () => {
             rooms={switcherModel(agents, {
               open: openRoomsRef.current,
               view: viewRoom,
-              worklanes,
+              projects,
               pendingSessionIds: permissionCards.filter(c => !c.resolved).map(c => c.sessionId),
-              pendingWorklaneBySession: Object.fromEntries(sessions.filter(s => s.worklaneId).map(s => [s.id, s.worklaneId!])),
+              pendingProjectBySession: Object.fromEntries(sessions.filter(s => s.projectId).map(s => [s.id, s.projectId!])),
               officeIncident: variant === 'incident',
               roomCatalog: roomCatalogRef.current,
             })}
-            onSelectWorklane={pickWorklane}
+            onSelectProject={pickProject}
+            onAddProject={trusted === true && !isSimMode ? () => setCreateProjectOpen(true) : undefined}
             onSelect={pickRoom}
           />
         )}

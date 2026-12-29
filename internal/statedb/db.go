@@ -14,7 +14,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const SchemaVersion = 3
+const SchemaVersion = 4
 const EndedHiredRetention = 24 * time.Hour
 
 var ErrConflict = errors.New("state conflict")
@@ -104,6 +104,48 @@ ALTER TABLE launches ADD COLUMN resume_session_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE launches ADD COLUMN resume_latest INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE hired ADD COLUMN resume_failed INTEGER NOT NULL DEFAULT 0;
 UPDATE schema_version SET version=3;
+`, `
+CREATE TABLE projects(
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  cwd TEXT NOT NULL UNIQUE,
+  default_agent TEXT NOT NULL DEFAULT 'agy',
+  default_model TEXT NOT NULL DEFAULT 'gemini-4-neon-high',
+  created_at INTEGER NOT NULL,
+  archived_at INTEGER
+);
+CREATE TABLE team_members(
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  role TEXT NOT NULL,
+  is_default_lead INTEGER NOT NULL DEFAULT 0,
+  agent TEXT NOT NULL DEFAULT 'agy',
+  model TEXT NOT NULL DEFAULT 'gemini-4-neon-high',
+  session_id TEXT NOT NULL DEFAULT '',
+  assigned_scope TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'idle',
+  hired_by TEXT NOT NULL DEFAULT 'default',
+  created_at INTEGER NOT NULL,
+  dismissed_at INTEGER
+);
+CREATE INDEX team_members_project ON team_members(project_id, dismissed_at);
+CREATE INDEX team_members_session ON team_members(session_id);
+CREATE TABLE team_tasks(
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  assigned_member_id TEXT NOT NULL DEFAULT '',
+  scope TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL DEFAULT 'user',
+  status TEXT NOT NULL DEFAULT 'pending',
+  result TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX team_tasks_project ON team_tasks(project_id, status);
+UPDATE schema_version SET version=4;
 `}
 
 func migrate(db *sql.DB) error {

@@ -1,42 +1,38 @@
-/** Runtime Worklane rooms, derived from (and never written into) static ROOMS. */
+/** Runtime project rooms, derived from (and never written into) static ROOMS. */
 
-import type { WorklaneInfo } from './types'
-import { HUB_ROOM, OFFICE_ROOM, ROOM_IDS, ROOMS, doorTo, type AgentSpot, type Room, type RoomId, type StaticRoomId, type WorklaneRoomId } from './rooms'
+import type { ProjectInfo } from './types'
+import { HUB_ROOM, OFFICE_ROOM, ROOM_IDS, ROOMS, doorTo, type AgentSpot, type Room, type RoomId, type StaticRoomId, type ProjectRoomId } from './rooms'
 
 export type RoomCatalog = ReadonlyMap<RoomId, Room>
 
-export function worklaneRoomId(worklaneId: string): WorklaneRoomId {
-  return `worklane:${encodeURIComponent(worklaneId)}`
+export function projectRoomId(projectId: string): ProjectRoomId {
+  return `project:${encodeURIComponent(projectId)}`
 }
 
-export function worklaneRoomName(order: number): string {
-  return `Room ${order}`
-}
-
-export function isWorklaneRoomId(id: RoomId): id is WorklaneRoomId {
-  return id.startsWith('worklane:')
+export function isProjectRoomId(id: RoomId): id is ProjectRoomId {
+  return id.startsWith('project:')
 }
 
 export function roomIds(catalog?: RoomCatalog): RoomId[] {
-  return [...ROOM_IDS, ...(catalog ? [...catalog.keys()].filter(isWorklaneRoomId) : [])]
+  return [...ROOM_IDS, ...(catalog ? [...catalog.keys()].filter(isProjectRoomId) : [])]
 }
 
 export function getRoom(id: RoomId, catalog?: RoomCatalog): Room {
-  if (isWorklaneRoomId(id)) {
+  if (isProjectRoomId(id)) {
     const room = catalog?.get(id)
-    if (!room) throw new Error(`Unknown Worklane room: ${id}`)
+    if (!room) throw new Error(`Unknown project room: ${id}`)
     return room
   }
   return ROOMS[id as StaticRoomId]
 }
 
 export function isOfficeLayoutRoom(id: RoomId, catalog?: RoomCatalog): boolean {
-  return id === OFFICE_ROOM || (isWorklaneRoomId(id) && (!catalog || catalog.has(id)))
+  return id === OFFICE_ROOM || (isProjectRoomId(id) && (!catalog || catalog.has(id)))
 }
 
 export function doorToRoom(from: RoomId, to: RoomId, catalog?: RoomCatalog): { x: number; y: number } | null {
-  if (from === HUB_ROOM && isWorklaneRoomId(to)) return doorTo(HUB_ROOM, OFFICE_ROOM)
-  if (isWorklaneRoomId(from) && to === HUB_ROOM) return doorTo(OFFICE_ROOM, HUB_ROOM)
+  if (from === HUB_ROOM && isProjectRoomId(to)) return doorTo(HUB_ROOM, OFFICE_ROOM)
+  if (isProjectRoomId(from) && to === HUB_ROOM) return doorTo(OFFICE_ROOM, HUB_ROOM)
   return getRoom(from, catalog).connections.find(connection => connection.toRoom === to)?.position ?? null
 }
 
@@ -50,28 +46,27 @@ export function getFreeSpotInRoom(roomId: RoomId, taken: ReadonlySet<string>, ty
   return getRoom(roomId, catalog).agentSpots.find(spot => (!type || spot.type === type) && !taken.has(spot.id)) ?? null
 }
 
-/** Build active rooms while retaining removed-room definitions needed by agents still exiting. */
-export function buildRoomCatalog(worklanes: readonly WorklaneInfo[], previous?: RoomCatalog): Map<RoomId, Room> {
+/** Build active project rooms while retaining removed-room definitions needed by agents still exiting. */
+export function buildRoomCatalog(projects: readonly ProjectInfo[], previous?: RoomCatalog): Map<RoomId, Room> {
   const catalog = new Map<RoomId, Room>()
-  const activeIds = new Set(worklanes.map(lane => lane.id))
+  const activeIds = new Set(projects.map(project => project.id))
   for (const [id, room] of previous ?? []) {
-    if (isWorklaneRoomId(id) && room.worklaneId && !activeIds.has(room.worklaneId)) catalog.set(id, room)
+    if (isProjectRoomId(id) && room.projectId && !activeIds.has(room.projectId)) catalog.set(id, room)
   }
   const template = ROOMS[OFFICE_ROOM]
-  for (const lane of worklanes) {
-    const id = worklaneRoomId(lane.id)
-    const roomName = worklaneRoomName(lane.order)
+  for (const project of projects) {
+    const id = projectRoomId(project.id)
     const existing = previous?.get(id)
-    if (existing?.worklaneId === lane.id && existing.name === roomName && existing.description === lane.room) {
+    if (existing?.projectId === project.id && existing.name === project.name && existing.description === project.cwd) {
       catalog.set(id, existing)
       continue
     }
     const clone: Room = {
       ...template,
       id,
-      name: roomName,
-      description: lane.room,
-      worklaneId: lane.id,
+      name: project.name,
+      description: project.cwd,
+      projectId: project.id,
       furniture: template.furniture.map(item => ({ ...item })),
       connections: template.connections.map(connection => ({ ...connection, position: { ...connection.position }, door: connection.door ? { ...connection.door } : undefined })),
       agentSpots: template.agentSpots.map(spot => ({ ...spot })),
@@ -85,7 +80,7 @@ export function buildRoomCatalog(worklanes: readonly WorklaneInfo[], previous?: 
   return catalog
 }
 
-/** Drop retired rooms only after no agent or transfer can still refer to them. */
-export function pruneRoomCatalog(catalog: RoomCatalog, liveWorklaneIds: ReadonlySet<string>, occupiedRoomIds: ReadonlySet<RoomId>): Map<RoomId, Room> {
-  return new Map([...catalog].filter(([id, room]) => !isWorklaneRoomId(id) || liveWorklaneIds.has(room.worklaneId ?? '') || occupiedRoomIds.has(id)))
+/** Drop retired project rooms only after no agent or transfer can still refer to them. */
+export function pruneRoomCatalog(catalog: RoomCatalog, liveProjectIds: ReadonlySet<string>, occupiedRoomIds: ReadonlySet<RoomId>): Map<RoomId, Room> {
+  return new Map([...catalog].filter(([id, room]) => !isProjectRoomId(id) || liveProjectIds.has(room.projectId ?? '') || occupiedRoomIds.has(id)))
 }

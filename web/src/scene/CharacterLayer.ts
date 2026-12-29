@@ -127,6 +127,8 @@ interface ManagedAgent {
   lastPropUrl: string | null
   lastEffectUrl: string | null
   lastTagKey: string
+  lastTagBgKey: string
+  lastBubbleDrawKey: string
   lastUnread: number
   hovered: boolean
   inspected: boolean
@@ -330,9 +332,9 @@ export class CharacterLayer {
     spriteStack.addChild(charSprite, hatSprite, propSprite)
     bodyGroup.addChild(shadowGfx, ringGfx, spriteStack)
 
-    // Effect bubble
+    // Effect bubble (filter enabled only when visible)
     const effectContainer = new Container()
-    effectContainer.filters = [this.effectGlow]
+    effectContainer.filters = null
     const effectSprite = new Sprite()
     effectSprite.anchor.set(0.5, 1)
     effectSprite.visible = false
@@ -448,6 +450,8 @@ export class CharacterLayer {
       lastPropUrl: null,
       lastEffectUrl: null,
       lastTagKey: '',
+      lastTagBgKey: '',
+      lastBubbleDrawKey: '',
       lastUnread: 0,
       hovered: false,
       inspected: false,
@@ -828,6 +832,12 @@ export class CharacterLayer {
     }
     // The boss action icon replaces the boss's regular status effect while active.
     m.effectContainer.visible = !(agent.id === BOSS_ID && !!ctx.bossEffect && ctx.officeInView)
+    const wantEffectGlow = m.effectContainer.visible && (m.effectSprite.visible || m.effectText.visible)
+    if (wantEffectGlow && !m.effectContainer.filters) {
+      m.effectContainer.filters = [this.effectGlow]
+    } else if (!wantEffectGlow && m.effectContainer.filters) {
+      m.effectContainer.filters = null
+    }
 
     // Compacting broom
     if (mainState === 'compacting') {
@@ -883,16 +893,21 @@ export class CharacterLayer {
           : 0xc9b48a
         m.tagText.style.fontWeight = tagKind === 'hard' || tagKind === 'err' ? 'bold' : 'normal'
       }
-      m.tagBg.clear()
-      const tw = m.tagText.width + 8 * PX_SCALE
-      const th = 11 * PX_SCALE
       const bgCol = tagKind === 'hard'
         ? (move && (elapsedSec % 1) < 0.5 ? 0xffb020 : 0xffd166)
         : tagKind === 'err' ? 0xc81e1e : 0x0a0806
-      const bgAlpha = tagKind === 'hard' || tagKind === 'err' ? 0.92 : 0.75
-      m.tagBg.roundRect(-tw / 2, 0, tw, th, 2 * PX_SCALE).fill({ color: bgCol, alpha: bgAlpha })
+      const tagBgKey = `${tagKey}:${bgCol}`
+      if (tagBgKey !== m.lastTagBgKey) {
+        m.lastTagBgKey = tagBgKey
+        m.tagBg.clear()
+        const tw = m.tagText.width + 8 * PX_SCALE
+        const th = 11 * PX_SCALE
+        const bgAlpha = tagKind === 'hard' || tagKind === 'err' ? 0.92 : 0.75
+        m.tagBg.roundRect(-tw / 2, 0, tw, th, 2 * PX_SCALE).fill({ color: bgCol, alpha: bgAlpha })
+      }
     } else {
       m.tagContainer.visible = false
+      m.lastTagBgKey = ''
     }
 
     // Speech bubble
@@ -903,25 +918,30 @@ export class CharacterLayer {
       const pop = move && ageSec < 0.2 ? ageSec / 0.2 : 1
       m.bubbleContainer.scale.set(pop)
       const isManager = agent.role === BOSS_ROLE
-      m.bubbleText.text = rawBubble
-      m.bubbleText.style.fill = isManager ? 0xc8b8ff : 0xeeeeee
-      m.bubbleText.position.set(0, -3 * PX_SCALE)
-      const bw = Math.max(24 * PX_SCALE, m.bubbleText.width + 12 * PX_SCALE)
-      const bh = m.bubbleText.height + 6 * PX_SCALE
-      const bg = isManager ? 0x1a1520 : 0x1a1a10
-      const border = isManager ? 0x5a4a80 : 0x4a4a30
-      m.bubbleBg.clear()
-      m.bubbleBg.roundRect(-bw / 2, -bh, bw, bh, 4 * PX_SCALE)
-        .fill(bg)
-        .stroke({ color: border, width: PX_SCALE })
-      // Tail triangle
-      m.bubbleBg.poly([
-        -4 * PX_SCALE, 0,
-        4 * PX_SCALE, 0,
-        0, 4 * PX_SCALE,
-      ]).fill(bg).stroke({ color: border, width: PX_SCALE })
+      const bubbleDrawKey = `${isManager ? 1 : 0}:${rawBubble}`
+      if (bubbleDrawKey !== m.lastBubbleDrawKey) {
+        m.lastBubbleDrawKey = bubbleDrawKey
+        m.bubbleText.text = rawBubble
+        m.bubbleText.style.fill = isManager ? 0xc8b8ff : 0xeeeeee
+        m.bubbleText.position.set(0, -3 * PX_SCALE)
+        const bw = Math.max(24 * PX_SCALE, m.bubbleText.width + 12 * PX_SCALE)
+        const bh = m.bubbleText.height + 6 * PX_SCALE
+        const bg = isManager ? 0x1a1520 : 0x1a1a10
+        const border = isManager ? 0x5a4a80 : 0x4a4a30
+        m.bubbleBg.clear()
+        m.bubbleBg.roundRect(-bw / 2, -bh, bw, bh, 4 * PX_SCALE)
+          .fill(bg)
+          .stroke({ color: border, width: PX_SCALE })
+        // Tail triangle
+        m.bubbleBg.poly([
+          -4 * PX_SCALE, 0,
+          4 * PX_SCALE, 0,
+          0, 4 * PX_SCALE,
+        ]).fill(bg).stroke({ color: border, width: PX_SCALE })
+      }
     } else {
       m.bubbleContainer.visible = false
+      m.lastBubbleDrawKey = ''
     }
   }
 }

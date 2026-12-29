@@ -27,6 +27,8 @@ export const AMBIENCE_KEY = 'agent-office-ambience'
 export const SEASON_KEY = 'agent-office-season'
 export const DAY_NIGHT_KEY = 'agent-office-daynight'
 export const CHAT_TOOL_CALLS_KEY = 'agent-office-chat-tools'
+export const INCIDENTS_KEY = 'agent-office-incidents'
+export const RANDOM_EVENTS_KEY = 'agent-office-random-events'
 
 /**
  * What the season setting can say: follow the date, always one holiday or
@@ -167,4 +169,35 @@ export function readShowToolCalls(storage: PrefStorage | null = pageStorage()): 
 /** Remember whether to post tool-call lines to chat. */
 export function saveShowToolCalls(on: boolean, storage: PrefStorage | null = pageStorage()): void {
   write(CHAT_TOOL_CALLS_KEY, on ? '1' : '0', storage)
+}
+
+// ---------------------------------------------------------------------------
+// Incident mode & random office events
+// ---------------------------------------------------------------------------
+
+/**
+ * Whether automatic/remote incident mode ("Prod Is Down") is enabled.
+ * @returns false unless '1' is stored
+ */
+export function readIncidentsEnabled(storage: PrefStorage | null = pageStorage()): boolean {
+  return read(INCIDENTS_KEY, storage) === '1'
+}
+
+/** Remember whether incident mode is enabled. */
+export function saveIncidentsEnabled(on: boolean, storage: PrefStorage | null = pageStorage()): void {
+  write(INCIDENTS_KEY, on ? '1' : '0', storage)
+}
+
+/**
+ * Whether periodic random office events (fire drills, power flickers, printer
+ * jams, fake deploy/standup announcements) are enabled.
+ * @returns false unless '1' is stored
+ */
+export function readRandomEventsEnabled(storage: PrefStorage | null = pageStorage()): boolean {
+  return read(RANDOM_EVENTS_KEY, storage) === '1'
+}
+
+/** Remember whether random office events are enabled. */
+export function saveRandomEventsEnabled(on: boolean, storage: PrefStorage | null = pageStorage()): void {
+  write(RANDOM_EVENTS_KEY, on ? '1' : '0', storage)
 }

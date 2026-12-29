@@ -18,13 +18,13 @@ import (
 	"github.com/alexpalyan/agent-office/internal/auth"
 	"github.com/alexpalyan/agent-office/internal/chat"
 	"github.com/alexpalyan/agent-office/internal/config"
-	"github.com/alexpalyan/agent-office/internal/control"
+	"github.com/alexpalyan/agent-office/internal/hire"
 	"github.com/alexpalyan/agent-office/internal/perms"
 	"github.com/alexpalyan/agent-office/internal/state"
 	"github.com/alexpalyan/agent-office/internal/statedb"
+	"github.com/alexpalyan/agent-office/internal/team"
 	"github.com/alexpalyan/agent-office/internal/tools"
 	"github.com/alexpalyan/agent-office/internal/transcript"
-	"github.com/alexpalyan/agent-office/internal/zentty"
 )
 
 const (
@@ -47,8 +47,8 @@ type Server struct {
 	office           *state.Office
 	hub              *Hub
 	companion        *CompanionHub
-	hire             HireService
-	worklanes        *zentty.WorklaneCatalog
+	hire             *hire.Service
+	team             *team.Runner
 	stateDB          *statedb.DB
 	videoPaused      bool
 	promptLocksMu    sync.Mutex
@@ -64,13 +64,13 @@ type sessionPromptLock struct {
 
 // Options configures optional runtime subsystems for Server.
 type Options struct {
-	Tokens    *auth.Tokens
-	Clients   *auth.ClientStore
-	Office    *state.Office
-	Hub       *Hub
-	Hire      HireService
-	Worklanes *zentty.WorklaneCatalog
-	StateDB   *statedb.DB
+	Tokens  *auth.Tokens
+	Clients *auth.ClientStore
+	Office  *state.Office
+	Hub     *Hub
+	Hire    *hire.Service
+	Team    *team.Runner
+	StateDB *statedb.DB
 }
 
 // New creates a new Server instance.
@@ -97,7 +97,7 @@ func New(rt config.Runtime, uiFS fs.FS, opts ...Options) *Server {
 			s.hub = opts[0].Hub
 		}
 		s.hire = opts[0].Hire
-		s.worklanes = opts[0].Worklanes
+		s.team = opts[0].Team
 		s.stateDB = opts[0].StateDB
 	}
 	if s.office != nil && s.office.RemoteTranscript == nil {
@@ -109,25 +109,6 @@ func New(rt config.Runtime, uiFS fs.FS, opts ...Options) *Server {
 		s.office.RemoteAsyncQuestions = func(origin, sessionID, client, transcriptPath string, sinceAtMs int64) []transcript.AsyncQuestion {
 			return s.companion.RequestAsyncQuestions(context.Background(), origin, sessionID, client, transcriptPath, sinceAtMs)
 		}
-	}
-	if s.office != nil {
-		s.office.WorklaneFor = func(sessionID string) string {
-			if s.worklanes == nil {
-				return ""
-			}
-			return s.worklanes.SessionAssociations()[sessionID]
-		}
-	}
-	s.syncOfficeHiredSessions()
-	if s.worklanes != nil {
-		s.worklanes.OnChange(func(rooms []zentty.Worklane, sessions map[string]string) {
-			if s.office != nil {
-				s.office.SetSessionWorklaneIDs(sessions)
-			}
-			if s.hub != nil {
-				s.hub.BroadcastTrusted(map[string]any{"type": "worklanes", "worklanes": rooms})
-			}
-		})
 	}
 	return s
 }
@@ -162,23 +143,14 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc("POST /signal", s.requireToken(maxJSONBodyBytes, s.handleSignal))
 		mux.HandleFunc("GET /signals", s.handleGetSignals)
 		mux.HandleFunc("POST /status", s.requireToken(maxJSONBodyBytes, s.handlePostStatus))
-		mux.HandleFunc("POST /state/panes", s.requireToken(8*1024, s.handlePutPane))
-		mux.HandleFunc("GET /state/panes", s.requireToken(0, s.handleListPanes))
-		mux.HandleFunc("GET /state/panes/{session}", s.requireToken(0, s.handleGetPane))
-		mux.HandleFunc("DELETE /state/panes/{session}", s.requireToken(0, s.handleDeletePane))
-		mux.HandleFunc("POST /state/launches", s.requireToken(maxJSONBodyBytes, s.handleCreateLaunch))
-		mux.HandleFunc("POST /state/launches/{id}/claim", s.requireToken(0, s.handleClaimLaunch))
-		mux.HandleFunc("POST /state/launches/{id}/ready", s.requireToken(maxJSONBodyBytes, s.handleReadyLaunch))
-		mux.HandleFunc("POST /state/launches/{id}/failed", s.requireToken(0, s.handleFailLaunch))
-		mux.HandleFunc("GET /state/launches/{id}/status", s.requireToken(0, s.handleLaunchStatus))
-		mux.HandleFunc("DELETE /state/launches/{id}", s.requireToken(0, s.handleDeleteLaunch))
-		mux.HandleFunc("POST /state/hired", s.requireToken(maxJSONBodyBytes, s.handlePutHired))
-		mux.HandleFunc("GET /state/hired", s.requireToken(0, s.handleListHired))
-		mux.HandleFunc("GET /state/hired/{pane}", s.requireToken(0, s.handleGetHired))
-		mux.HandleFunc("GET /state/hired/{pane}/runtime", s.requireToken(0, s.handleGetHiredRuntime))
-		mux.HandleFunc("GET /state/hired/{pane}/rehire", s.requireToken(0, s.handleGetHiredForRehire))
-		mux.HandleFunc("PATCH /state/hired/{pane}", s.requireToken(maxJSONBodyBytes, s.handlePatchHired))
-		mux.HandleFunc("DELETE /state/hired/{pane}", s.requireToken(0, s.handleDeleteHired))
+		mux.HandleFunc("GET /projects", s.handleGetProjects)
+		mux.HandleFunc("POST /projects", s.requireOwnerOrUI(maxJSONBodyBytes, s.handlePostProjects))
+		mux.HandleFunc("DELETE /projects/{id}", s.requireOwnerOrUI(maxJSONBodyBytes, s.handleDeleteProject))
+		mux.HandleFunc("GET /projects/{id}/members", s.handleGetProjectMembers)
+		mux.HandleFunc("POST /projects/{id}/members", s.requireOwnerOrUI(maxJSONBodyBytes, s.handlePostProjectMembers))
+		mux.HandleFunc("POST /projects/{id}/members/{memberId}/dismiss", s.requireOwnerOrUI(maxJSONBodyBytes, s.handlePostDismissMember))
+		mux.HandleFunc("GET /projects/{id}/tasks", s.handleGetProjectTasks)
+		mux.HandleFunc("POST /projects/{id}/tasks", s.requireOwnerOrUI(maxJSONBodyBytes, s.handlePostProjectTasks))
 		mux.HandleFunc("GET /status", s.handleGetStatus)
 		mux.HandleFunc("GET /agents", s.handleGetAgents)
 		mux.HandleFunc("GET /agents/{id}", s.handleGetAgentByID)
@@ -198,8 +170,6 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc("GET /permission/{id}", s.requireToken(0, s.handleGetPermissionByID))
 		mux.HandleFunc("POST /permission/{id}", s.requireUi(maxJSONBodyBytes, s.handlePostPermissionByID))
 		mux.HandleFunc("POST /sessions/{id}/interrupt", s.requireUi(0, s.handlePostInterrupt))
-		mux.HandleFunc("POST /sessions/{id}/screen-answer", s.requireUi(maxJSONBodyBytes, s.handlePostScreenAnswer))
-		mux.HandleFunc("POST /sessions/{id}/steer", s.requireUi(maxJSONBodyBytes, s.handlePostCodexSteer))
 
 		// Chat
 		mux.HandleFunc("GET /chat", s.handleGetChat)
@@ -240,42 +210,6 @@ func (s *Server) Handler() http.Handler {
 	}
 
 	return s.securityMiddleware(mux)
-}
-
-func (s *Server) handlePostCodexSteer(w http.ResponseWriter, r *http.Request, body []byte) {
-	var request struct {
-		Text string `json:"text"`
-	}
-	if json.Unmarshal(body, &request) != nil || strings.TrimSpace(request.Text) == "" || len([]rune(request.Text)) > 4000 {
-		writeJSON(w, http.StatusBadRequest, control.Result{Reason: "bad-request"})
-		return
-	}
-	id := r.PathValue("id")
-	var session *state.Session
-	for _, candidate := range s.office.SessionsList(false) {
-		if candidate.ID == id {
-			copy := candidate
-			session = &copy
-			break
-		}
-	}
-	if session == nil || session.State != "active" || session.Client != "codex" || !session.Controllable || session.Main.State != "working" {
-		writeJSON(w, http.StatusConflict, control.Result{Reason: "screen-changed"})
-		return
-	}
-	unlock := s.lockPromptSession(id)
-	defer unlock()
-	var result control.Result
-	if session.Origin != "" {
-		result = s.companion.SteerCodexDuringTurn(r.Context(), session.Origin, id, request.Text)
-	} else {
-		result = control.SteerCodexDuringTurn(r.Context(), id, request.Text)
-	}
-	if !result.OK {
-		writeJSON(w, http.StatusConflict, result)
-		return
-	}
-	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) handleModPing(w http.ResponseWriter, r *http.Request, rawBody []byte) {
@@ -349,9 +283,6 @@ func (s *Server) handleEvent(w http.ResponseWriter, r *http.Request, rawBody []b
 	if errMsg != "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": errMsg})
 		return
-	}
-	if typ, _ := body["type"].(string); typ == "session_started" || typ == "session_ended" || typ == "session_registry" {
-		s.syncOfficeHiredSessions()
 	}
 	if permID, waitInfo, ok := s.office.OpenPermissionWait(body, 0); ok {
 		resp["permissionId"] = permID
@@ -522,9 +453,6 @@ func (s *Server) handleHookTool(w http.ResponseWriter, r *http.Request, rawBody 
 		if _, errMsg := s.office.IngestEvent(ev); errMsg != "" {
 			continue
 		}
-		if typ, _ := ev["type"].(string); typ == "session_started" || typ == "session_ended" || typ == "session_registry" {
-			s.syncOfficeHiredSessions()
-		}
 		count++
 		if tool == "antigravity" && event == "Stop" && ar.kind != authClient && ev["type"] == "session_turn_end" {
 			if text, _ := ev["text"].(string); text == "" {
@@ -591,15 +519,6 @@ func (s *Server) pollAgyReply(sessionID, transcriptPath, home string, turnEndAt 
 	defer cancel()
 	if reply := transcript.WaitForAgyReply(ctx, transcriptPath, home, agyReplyPollInterval); reply != "" {
 		s.office.UpdateAgyLastReply(sessionID, transcriptPath, reply, turnEndAt)
-	}
-}
-
-func (s *Server) syncOfficeHiredSessions() {
-	if s.office == nil {
-		return
-	}
-	if dismisser, ok := s.hire.(HireDismisser); ok {
-		s.office.SetOfficeHiredSessions(dismisser.HiredSessions())
 	}
 }
 
@@ -715,11 +634,6 @@ func (s *Server) handleGetSessions(w http.ResponseWriter, r *http.Request) {
 	withText := s.tokens != nil && s.tokens.TokenMatches(auth.BearerToken(r))
 	trusted := s.tokens != nil && s.tokens.UIAuthed(r)
 	sessions := s.office.SessionsListFor(withText, trusted)
-	if !trusted {
-		for i := range sessions {
-			sessions[i].WorklaneID = ""
-		}
-	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sessions": sessions,
 	})
@@ -875,7 +789,7 @@ func (s *Server) handlePostInterrupt(w http.ResponseWriter, r *http.Request, _ [
 		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "reason": "no-channel"})
 		return
 	}
-	if session.Controllable && session.Origin != "" && !s.CompanionOnline(session.Origin) {
+	if session.Origin != "" && !s.CompanionOnline(session.Origin) {
 		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "reason": "companion-offline"})
 		return
 	}
@@ -900,7 +814,7 @@ func (s *Server) handlePostInterrupt(w http.ResponseWriter, r *http.Request, _ [
 		select {
 		case <-waiter:
 			timer.Stop()
-			writeJSON(w, http.StatusOK, control.Result{OK: true, Reason: "mod-claimed"})
+			writeJSON(w, http.StatusOK, companionResult{OK: true, Reason: "mod-claimed"})
 			return
 		case <-timer.C:
 		}
@@ -910,74 +824,24 @@ func (s *Server) handlePostInterrupt(w http.ResponseWriter, r *http.Request, _ [
 			return
 		}
 		if !claimed {
-			writeJSON(w, http.StatusOK, control.Result{OK: true, Reason: "mod-claimed"})
-			return
-		}
-		if !session.Controllable {
-			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "reason": "no-channel"})
+			writeJSON(w, http.StatusOK, companionResult{OK: true, Reason: "mod-claimed"})
 			return
 		}
 	}
-	var result control.Result
 	if session.Origin != "" {
-		result = s.companion.InterruptSession(r.Context(), session.Origin, session.ID, tool, session.Main)
-	} else {
-		result = control.Interrupt(r.Context(), control.Request{SessionID: session.ID, Tool: tool, SessionState: session.Main.State, NeedsYouKind: needsYouKind(session.Main.NeedsYou), LastTurnEndAt: session.Main.LastTurnEndAt})
-	}
-	if !result.OK {
-		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "reason": result.Reason})
-		return
-	}
-	if result.Reason != "already-idle" {
-		name := s.office.NoteSessionInterrupted(session.ID)
-		s.office.SystemLine(s.office.T("server.system.interruptedFromOffice", map[string]any{"name": name}))
-	}
-	writeJSON(w, http.StatusOK, result)
-}
-
-func (s *Server) handlePostScreenAnswer(w http.ResponseWriter, r *http.Request, body []byte) {
-	var request struct {
-		Label string `json:"label"`
-	}
-	if json.Unmarshal(body, &request) != nil || request.Label == "" {
-		writeJSON(w, http.StatusBadRequest, control.Result{Reason: "bad-request"})
-		return
-	}
-	id := r.PathValue("id")
-	var session *state.Session
-	for _, candidate := range s.office.SessionsList(false) {
-		if candidate.ID == id {
-			copy := candidate
-			session = &copy
-			break
+		result := s.companion.InterruptSession(r.Context(), session.Origin, session.ID, tool, session.Main)
+		if !result.OK {
+			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "reason": result.Reason})
+			return
 		}
-	}
-	if session == nil || session.State != "active" ||
-		(session.Client != "codex" && session.Client != "antigravity") ||
-		session.Origin != "" || !session.Controllable || session.Main.NeedsYou == nil ||
-		session.Main.NeedsYou.Kind != "screen-menu" || session.Main.NeedsYou.ScreenMenu == nil {
-		writeJSON(w, http.StatusConflict, control.Result{Reason: "screen-changed"})
+		if result.Reason != "already-idle" {
+			name := s.office.NoteSessionInterrupted(session.ID)
+			s.office.SystemLine(s.office.T("server.system.interruptedFromOffice", map[string]any{"name": name}))
+		}
+		writeJSON(w, http.StatusOK, result)
 		return
 	}
-	menu := session.Main.NeedsYou.ScreenMenu
-	expected := control.ScreenMenu{Kind: menu.Kind, Question: menu.Question}
-	for _, option := range menu.Options {
-		expected.Options = append(expected.Options, control.ScreenOption{Key: option.Key, Label: option.Label, Shortcut: option.Shortcut, Safe: option.Safe, Selected: option.Selected})
-	}
-	unlock := s.lockPromptSession(id)
-	defer unlock()
-	var result control.Result
-	if session.Client == "antigravity" {
-		result = control.AnswerAgyMenu(r.Context(), id, expected, request.Label)
-	} else {
-		result = control.AnswerCodexMenu(r.Context(), id, expected, request.Label, control.Request{SessionState: session.Main.State, NeedsYouKind: needsYouKind(session.Main.NeedsYou), LastTurnEndAt: session.Main.LastTurnEndAt})
-	}
-	if !result.OK {
-		writeJSON(w, http.StatusConflict, result)
-		return
-	}
-	s.office.SetScreenMenu(id, nil)
-	writeJSON(w, http.StatusOK, result)
+	writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "reason": "no-channel"})
 }
 
 func needsYouKind(needsYou *state.NeedsYou) string {
@@ -1269,14 +1133,13 @@ func (s *Server) deliverPrompt(session chat.MentionTarget, item chat.QueuedPromp
 		return // A previous delivery worker already claimed this prompt.
 	}
 	for claimed != nil {
-		var result control.Result
-		if session.Origin != "" {
-			result = s.companion.DeliverPrompt(context.Background(), session.Origin, session.ID, session.Client, claimed.Text, session.LastStatus == "interrupted from the office", main)
-		} else if session.Client == "codex" {
-			result = control.Deliver(context.Background(), control.Request{SessionID: session.ID, Tool: "codex", Text: claimed.Text, AfterInterrupt: session.LastStatus == "interrupted from the office", SessionState: main.State, NeedsYouKind: needsYouKind(main.NeedsYou), LastTurnEndAt: main.LastTurnEndAt})
-		} else {
-			result = control.Deliver(context.Background(), control.Request{SessionID: session.ID, Tool: "antigravity", Text: claimed.Text, SessionState: main.State, NeedsYouKind: needsYouKind(main.NeedsYou), LastTurnEndAt: main.LastTurnEndAt})
+		if session.Origin == "" {
+			if s.office.PromptQueue != nil {
+				_, _ = s.office.PromptQueue.Requeue(session.ID, *claimed)
+			}
+			return
 		}
+		result := s.companion.DeliverPrompt(context.Background(), session.Origin, session.ID, session.Client, claimed.Text, session.LastStatus == "interrupted from the office", main)
 		if !result.OK {
 			if s.office.PromptQueue != nil {
 				if _, err := s.office.PromptQueue.Requeue(session.ID, *claimed); err != nil {

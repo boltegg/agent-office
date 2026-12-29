@@ -5,7 +5,7 @@
  */
 
 import { describe, expect, it } from 'vitest'
-import { switcherModel, planOrder, viewableRoom, planRoomLabel, MAX_DOTS, type PlanRoom, worklaneSelectionAfterCatalogChange } from '../src/roomSwitcher'
+import { switcherModel, planOrder, viewableRoom, planRoomLabel, MAX_DOTS, type PlanRoom, projectSelectionAfterCatalogChange } from '../src/roomSwitcher'
 import { exportRoomLayout, doorTargets, doorTargetLabel, helperRoom, SPOT_PREFIX, type PlacedItem } from '../src/placementExport'
 import { ROOMS, ROOM_IDS, HUB_ROOM, OFFICE_ROOM, type RoomId } from '../src/rooms'
 import { openRoomSet } from '../src/roomAccess'
@@ -13,7 +13,7 @@ import { createAgent } from '../src/agentManager'
 import { mainId } from '../src/mainState'
 import { BOSS_ID } from '../src/officeReducer'
 import type { Agent } from '../src/types'
-import { buildRoomCatalog, worklaneRoomId } from '../src/roomCatalog'
+import { buildRoomCatalog, projectRoomId } from '../src/roomCatalog'
 
 const ALL = openRoomSet([], true)
 const OFFICE_ONLY = openRoomSet([OFFICE_ROOM])
@@ -31,70 +31,70 @@ const box = (model: PlanRoom[], id: RoomId) => model.find(r => r.id === id)!
 // ---------------------------------------------------------------------------
 
 describe('the floor plan model', () => {
-  it('lists physical Worklane rooms after Office and shows agents only where they stand', () => {
-    const lanes = [
-      { id: 'lane-a', order: 1, isFocused: false, room: 'Design', paneCount: 1 },
-      { id: 'lane-b', order: 2, isFocused: false, room: 'Review', paneCount: 1 },
+  it('lists physical project rooms after Office and shows agents only where they stand', () => {
+    const projects = [
+      { id: 'proj-a', name: 'Design', cwd: '/tmp/design', order: 1, defaultAgent: 'agy', defaultModel: 'gemini-4-neon-high', members: [] },
+      { id: 'proj-b', name: 'Review', cwd: '/tmp/review', order: 2, defaultAgent: 'agy', defaultModel: 'gemini-4-neon-high', members: [] },
     ]
-    const catalog = buildRoomCatalog(lanes)
-    const laneAId = worklaneRoomId('lane-a')
-    const laneBId = worklaneRoomId('lane-b')
+    const catalog = buildRoomCatalog(projects)
+    const projAId = projectRoomId('proj-a')
+    const projBId = projectRoomId('proj-b')
     const roster = [
-      someone('a', laneAId, { worklaneId: 'lane-a' }),
-      someone('b', laneBId, { worklaneId: 'lane-b', lastFailed: true }),
+      someone('a', projAId, { projectId: 'proj-a' }),
+      someone('b', projBId, { projectId: 'proj-b', lastFailed: true }),
       someone('c', OFFICE_ROOM),
-      someone('visiting', 'lunch-room', { worklaneId: 'lane-b' }),
+      someone('visiting', 'lunch-room', { projectId: 'proj-b' }),
     ]
-    const open = new Set([...ALL, laneAId, laneBId])
-    const model = switcherModel(roster, { open, view: laneAId, worklanes: lanes, roomCatalog: catalog })
-    expect(model.map(room => room.id)).toEqual(['meeting-room', 'server-room', 'lunch-room', 'main-office', laneAId, laneBId, 'corridor'])
-    expect(model.find(room => room.id === laneAId)?.dots.map(dot => dot.id)).toEqual(['a'])
-    expect(model.find(room => room.id === laneBId)?.dots.map(dot => dot.id)).toEqual(['b'])
-    expect(model.find(room => room.id === laneBId)?.mark).toBe('trouble')
+    const open = new Set([...ALL, projAId, projBId])
+    const model = switcherModel(roster, { open, view: projAId, projects, roomCatalog: catalog })
+    expect(model.map(room => room.id)).toEqual(['meeting-room', 'server-room', 'lunch-room', 'main-office', projAId, projBId, 'corridor'])
+    expect(model.find(room => room.id === projAId)?.dots.map(dot => dot.id)).toEqual(['a'])
+    expect(model.find(room => room.id === projBId)?.dots.map(dot => dot.id)).toEqual(['b'])
+    expect(model.find(room => room.id === projBId)?.mark).toBe('trouble')
     expect(model.find(room => room.id === 'lunch-room')?.dots.map(dot => dot.id)).toEqual(['visiting'])
   })
 
-  it('uses Room N squares with names only in tooltip and aria text; no Worklanes keeps the main plan', () => {
-    const worklanes = [
-      { id: 'lane-a', order: 1, isFocused: false, room: 'Design · client', paneCount: 1 },
-      { id: 'lane-b', order: 2, isFocused: true, room: 'Review · office', paneCount: 2 },
+  it('uses project names on squares with cwd in tooltip and aria text; no projects keeps the main plan', () => {
+    const projects = [
+      { id: 'proj-a', name: 'Design', cwd: '/work/design', order: 1, defaultAgent: 'agy', defaultModel: 'gemini-4-neon-high', members: [] },
+      { id: 'proj-b', name: 'Review', cwd: '/work/review', order: 2, defaultAgent: 'agy', defaultModel: 'gemini-4-neon-high', members: [] },
     ]
-    const claude = someone(mainId('s-lane'), 'lunch-room', { sessionId: 's-lane', worklaneId: 'lane-a', mainState: 'needs-you', needsYou: { kind: 'permission', since: 1 } })
-    const catalog = buildRoomCatalog(worklanes)
-    const laneAId = worklaneRoomId('lane-a'), laneBId = worklaneRoomId('lane-b')
-    const model = switcherModel([claude, someone('bad', laneBId, { worklaneId: 'lane-b', lastFailed: true }), someone('open')], {
-      open: new Set([...ALL, laneAId, laneBId]), view: laneBId, worklanes, roomCatalog: catalog,
+    const claude = someone(mainId('s-proj'), 'lunch-room', { sessionId: 's-proj', projectId: 'proj-a', mainState: 'needs-you', needsYou: { kind: 'permission', since: 1 } })
+    const catalog = buildRoomCatalog(projects)
+    const projAId = projectRoomId('proj-a'), projBId = projectRoomId('proj-b')
+    const model = switcherModel([claude, someone('bad', projBId, { projectId: 'proj-b', lastFailed: true }), someone('open')], {
+      open: new Set([...ALL, projAId, projBId]), view: projBId, projects, roomCatalog: catalog,
     })
-    expect(model.map(room => room.id)).toEqual(['meeting-room', 'server-room', 'lunch-room', 'main-office', laneAId, laneBId, 'corridor'])
-    const laneA = model.find(room => room.worklaneId === 'lane-a')!
-    const laneB = model.find(room => room.worklaneId === 'lane-b')!
-    expect(laneA).toMatchObject({ name: 'Room 1', short: 'Room 1', description: 'Design · client', count: 0, mark: null, current: false })
-    expect(laneA.dots).toEqual([])
-    expect(planRoomLabel(laneA)).toContain('Room 1, Design · client')
-    expect(laneB).toMatchObject({ name: 'Room 2', description: 'Review · office', mark: 'trouble', current: true })
+    expect(model.map(room => room.id)).toEqual(['meeting-room', 'server-room', 'lunch-room', 'main-office', projAId, projBId, 'corridor'])
+    const projA = model.find(room => room.projectId === 'proj-a')!
+    const projB = model.find(room => room.projectId === 'proj-b')!
+    expect(projA).toMatchObject({ name: 'Design', short: 'Design', description: '/work/design', count: 0, mark: null, current: false })
+    expect(projA.dots).toEqual([])
+    expect(planRoomLabel(projA)).toContain('Design, /work/design')
+    expect(projB).toMatchObject({ name: 'Review', description: '/work/review', mark: 'trouble', current: true })
     expect(model.find(room => room.id === 'main-office')?.dots.map(dot => dot.id)).toEqual(['open'])
-    expect(model.find(room => room.id === 'lunch-room')?.dots.map(dot => dot.id)).toEqual([mainId('s-lane')])
+    expect(model.find(room => room.id === 'lunch-room')?.dots.map(dot => dot.id)).toEqual([mainId('s-proj')])
     expect(model.find(room => room.id === 'lunch-room')?.mark).toBe('needs-you')
-    const onStartup = switcherModel([], { open: new Set([...ALL, laneAId, laneBId]), view: OFFICE_ROOM, worklanes, roomCatalog: catalog })
+    const onStartup = switcherModel([], { open: new Set([...ALL, projAId, projBId]), view: OFFICE_ROOM, projects, roomCatalog: catalog })
     expect(onStartup.find(room => room.id === 'main-office')?.current).toBe(true)
-    expect(onStartup.find(room => room.worklaneId === 'lane-b')?.current).toBe(false)
+    expect(onStartup.find(room => room.projectId === 'proj-b')?.current).toBe(false)
     expect(switcherModel([], { open: ALL, view: OFFICE_ROOM }).map(room => room.id)).toEqual(['meeting-room', 'server-room', 'lunch-room', 'main-office', 'corridor'])
   })
 
   it('shows the boss dot in the physical room he occupies', () => {
-    const worklanes = [{ id: 'lane-a', order: 1, isFocused: false, room: 'Design', paneCount: 1 }]
-    const laneId = worklaneRoomId('lane-a')
-    const catalog = buildRoomCatalog(worklanes)
-    const roster = [someone(BOSS_ID, laneId), someone('worker', laneId, { worklaneId: 'lane-a' })]
-    const officeView = switcherModel(roster, { open: new Set([...ALL, laneId]), view: OFFICE_ROOM, worklanes, roomCatalog: catalog })
+    const projects = [{ id: 'proj-a', name: 'Design', cwd: '/tmp/design', order: 1, defaultAgent: 'agy', defaultModel: 'gemini-4-neon-high', members: [] }]
+    const projId = projectRoomId('proj-a')
+    const catalog = buildRoomCatalog(projects)
+    const roster = [someone(BOSS_ID, projId), someone('worker', projId, { projectId: 'proj-a' })]
+    const officeView = switcherModel(roster, { open: new Set([...ALL, projId]), view: OFFICE_ROOM, projects, roomCatalog: catalog })
     expect(officeView.find(room => room.id === OFFICE_ROOM)?.dots.map(dot => dot.id)).not.toContain(BOSS_ID)
-    expect(officeView.find(room => room.id === laneId)?.dots.map(dot => dot.id)).toContain(BOSS_ID)
+    expect(officeView.find(room => room.id === projId)?.dots.map(dot => dot.id)).toContain(BOSS_ID)
   })
 
-  it('falls back to Office only when a selected Worklane disappears; focus does not select a room', () => {
-    expect(worklaneSelectionAfterCatalogChange('lane-a', ['lane-a', 'lane-b'])).toBe('lane-a')
-    expect(worklaneSelectionAfterCatalogChange('lane-a', ['lane-b'])).toBeNull()
-    expect(worklaneSelectionAfterCatalogChange(null, ['lane-b'])).toBeNull()
+  it('falls back to Office only when a selected project disappears', () => {
+    expect(projectSelectionAfterCatalogChange('proj-a', ['proj-a', 'proj-b'])).toBe('proj-a')
+    expect(projectSelectionAfterCatalogChange('proj-a', ['proj-b'])).toBeNull()
+    expect(projectSelectionAfterCatalogChange(null, ['proj-b'])).toBeNull()
   })
 
   it('is empty while the office is the only open room: no switcher at all', () => {

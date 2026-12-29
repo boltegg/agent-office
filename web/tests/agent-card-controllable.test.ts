@@ -16,12 +16,12 @@ function card(controllable: boolean, mainState: 'idle' | 'working' = 'idle', sto
   return renderToStaticMarkup(React.createElement(AgentCard, { agentId: 'main-s1', agent, sessions: [session], onClose: () => {} }))
 }
 
-describe('AgentCard Zentty badge', () => {
+describe('AgentCard controls', () => {
   afterEach(() => vi.unstubAllGlobals())
 
-  it('shows the badge only for a controllable session', () => {
+  it('never shows a Zentty badge', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false }))
-    expect(card(true)).toContain('Zentty')
+    expect(card(true)).not.toContain('Zentty')
     expect(card(false)).not.toContain('Zentty')
   })
 

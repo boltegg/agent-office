@@ -107,5 +107,35 @@ func Resolve(agent, override string, env []string, lookPath func(string) (string
 	if lookPath == nil {
 		lookPath = exec.LookPath
 	}
-	return lookPath(strings.ToLower(strings.TrimSpace(agent)))
+	target := strings.ToLower(strings.TrimSpace(agent))
+	if found, err := lookPath(target); err == nil {
+		return found, nil
+	} else if target == "claude" {
+		if desktop := findClaudeDesktopBinary(); desktop != "" {
+			return desktop, nil
+		}
+		return "", err
+	} else {
+		return "", err
+	}
+}
+
+func findClaudeDesktopBinary() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	pattern := filepath.Join(home, "Library", "Application Support", "Claude", "claude-code", "*", "*", "claude.app", "Contents", "MacOS", "claude")
+	matches, err := filepath.Glob(pattern)
+	if err != nil || len(matches) == 0 {
+		return ""
+	}
+	// Pick lexicographically newest version path that is executable.
+	best := ""
+	for _, m := range matches {
+		if Validate("claude", m) == nil && m > best {
+			best = m
+		}
+	}
+	return best
 }

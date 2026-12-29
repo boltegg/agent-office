@@ -9,13 +9,24 @@ import (
 	"time"
 )
 
-// AgyCLITranscriptRoot returns the only root from which an AGY CLI transcript
-// may be read for the current user.
+// AgyCLITranscriptRoot returns the root from which an AGY CLI transcript may be read.
 func AgyCLITranscriptRoot(home string) string {
 	if home == "" {
 		return ""
 	}
 	return filepath.Join(home, ".gemini", "antigravity-cli", "brain")
+}
+
+// AgyTranscriptRoots returns all local roots from which an AGY CLI or Desktop
+// transcript may be read for the current user.
+func AgyTranscriptRoots(home string) []string {
+	if home == "" {
+		return nil
+	}
+	return []string{
+		filepath.Join(home, ".gemini", "antigravity-cli", "brain"),
+		filepath.Join(home, ".gemini", "antigravity", "brain"),
+	}
 }
 
 // LastAgyReply returns the last non-empty PLANNER_RESPONSE after the most
@@ -154,28 +165,33 @@ func AgyTurnState(path, home string, lastAnswerAt time.Time) (state, reply strin
 }
 
 func validatedAgyTranscript(path, home string) (string, os.FileInfo, bool) {
-	root := AgyCLITranscriptRoot(home)
 	name := filepath.Base(path)
-	if root == "" || (name != "transcript.jsonl" && name != "transcript_full.jsonl") || !hasOnlyRegularAgyPath(path, root) {
+	if name != "transcript.jsonl" && name != "transcript_full.jsonl" {
 		return "", nil, false
 	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return "", nil, false
+	for _, root := range AgyTranscriptRoots(home) {
+		if !hasOnlyRegularAgyPath(path, root) {
+			continue
+		}
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			return "", nil, false
+		}
+		realPath, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return "", nil, false
+		}
+		realRoot, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(realRoot, realPath)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		return root, info, true
 	}
-	realPath, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return "", nil, false
-	}
-	realRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return "", nil, false
-	}
-	rel, err := filepath.Rel(realRoot, realPath)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", nil, false
-	}
-	return root, info, true
+	return "", nil, false
 }
 
 func hasOnlyRegularAgyPath(path, root string) bool {

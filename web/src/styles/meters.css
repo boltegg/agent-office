@@ -164,6 +164,19 @@
 }
 .ms-cost-none { color: var(--meter-label); }
 
+.meters-cli-hint {
+  margin-top: 5px;
+  padding: 3px 5px 0;
+  border-top: 1px dashed var(--meter-border);
+  font-size: 7.5px;
+  line-height: 1.35;
+  color: var(--meter-sub);
+  cursor: default;
+}
+.meters-cli-hint:hover {
+  color: var(--meter-fg);
+}
+
 /* ELECTRICITY gauge: log-scale fill, stripes flow faster the more it burns */
 .meter-gauge {
   position: relative;

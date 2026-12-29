@@ -212,9 +212,6 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			uiTok = s.tokens.UIToken
 		}
 		snapshot := s.office.BuildSnapshot(trusted, uiTok)
-		if trusted && s.worklanes != nil {
-			snapshot["worklanes"] = s.worklanes.Snapshot()
-		}
 		snapFrame, _ := json.Marshal(snapshot)
 		_ = conn.Write(ctx, websocket.MessageText, snapFrame)
 	}

@@ -160,7 +160,7 @@ export function buildNavGrid(room: Room, stageH = 563): NavGrid {
     const fp = footprintOf(f, stageH)
     if (fp) (f.type.startsWith('desk') ? desks : rest).push(fp)
   }
-  const obstacles = [...islands(desks), ...rest, ...(BAKED[room.worklaneId ? 'main-office' : room.id as keyof typeof BAKED] ?? [])]
+  const obstacles = [...islands(desks), ...rest, ...(BAKED[room.projectId ? 'main-office' : room.id as keyof typeof BAKED] ?? [])]
   const cols = Math.round(100 / NAV_CELL), rows = cols
   const free = new Uint8Array(cols * rows)
   for (let r = 0; r < rows; r++) {
@@ -382,7 +382,7 @@ export interface OccupiedDepthSeat {
 const FIGURE_HALF_W = 2
 
 function depthItemsFor(room: RoomId, stageH = 563, catalog?: RoomCatalog): DepthItem[] {
-  const cacheKey = getRoom(room, catalog).worklaneId ? 'main-office' : room
+  const cacheKey = getRoom(room, catalog).projectId ? 'main-office' : room
   let items = depthItems.get(cacheKey)
   if (items) return items
   items = []

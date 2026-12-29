@@ -8,25 +8,66 @@ import (
 
 	"github.com/alexpalyan/agent-office/internal/agy"
 	"github.com/alexpalyan/agent-office/internal/chat"
+	"github.com/alexpalyan/agent-office/internal/statedb"
 	"github.com/alexpalyan/agent-office/internal/transcript"
 )
 
-func TestScreenMenuSetsAndClearsNeedsYou(t *testing.T) {
-	var count int
-	o := NewOffice(120, nil, nil, func(any) { count++ })
-	if _, msg := o.IngestEvent(map[string]any{"type": "session_started", "sessionId": "codex:screen-menu", "client": "codex"}); msg != "" {
+func TestPersistentProjectMemberSurvivesSessionEndAndStaleSweep(t *testing.T) {
+	db, err := statedb.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	o := NewOffice(1, nil, nil, nil)
+	if err := o.AttachStateDB(db); err != nil {
+		t.Fatal(err)
+	}
+	projectDir := t.TempDir()
+	proj, created, err := o.EnsureProject(projectDir, "demo", "agy", "gemini-4-neon-high")
+	if err != nil || !created || len(proj.Members) != 1 || !proj.Members[0].IsDefaultLead {
+		t.Fatalf("EnsureProject = (%+v, %v, %v)", proj, created, err)
+	}
+	lead := proj.Members[0]
+	if _, msg := o.IngestEvent(map[string]any{"type": "session_started", "sessionId": "antigravity:s1", "cwd": projectDir, "client": "antigravity"}); msg != "" {
 		t.Fatal(msg)
 	}
-	o.SetScreenMenu("codex:screen-menu", &ScreenMenu{Kind: "permission-menu", Question: "Run command?", Options: []ScreenMenuOption{{Key: "1", Label: "Yes"}}})
-	sess := o.SessionsList(false)[0]
-	if sess.Main.State != "needs-you" || sess.Main.NeedsYou == nil || sess.Main.NeedsYou.ScreenMenu == nil {
-		t.Fatalf("menu state = %+v", sess.Main)
+	// Session end transitions persistent member to idle without ending the session.
+	if _, msg := o.IngestEvent(map[string]any{"type": "session_ended", "sessionId": "antigravity:s1"}); msg != "" {
+		t.Fatal(msg)
 	}
-	n := count
-	o.SetScreenMenu("codex:screen-menu", nil)
+	sess := o.SessionsList(false)[0]
+	if sess.State != "active" || sess.Main.State != "idle" {
+		t.Fatalf("persistent member session should remain active/idle after session_ended, got %+v", sess)
+	}
+	// Stale sweep also keeps the member alive.
+	o.mu.Lock()
+	o.sessions["antigravity:s1"].LastActivityAt = 1
+	o.sessions["antigravity:s1"].Main.State = "working"
+	o.mu.Unlock()
+	o.SweepStale()
 	sess = o.SessionsList(false)[0]
-	if sess.Main.State != "idle" || sess.Main.NeedsYou != nil || count != n+1 {
-		t.Fatalf("cleared state = %+v broadcasts=%d", sess.Main, count)
+	if sess.State != "active" || sess.Main.State != "idle" {
+		t.Fatalf("persistent member session should remain active/idle after SweepStale, got %+v", sess)
+	}
+	// Explicit dismiss of default lead resets its session while keeping the lead slot.
+	if _, resetOnly, err := o.DismissMember(proj.ID, lead.ID); err != nil || !resetOnly {
+		t.Fatalf("DismissMember(lead) = (%v, %v)", resetOnly, err)
+	}
+	after, _ := o.GetProject(proj.ID)
+	if len(after.Members) != 1 || after.Members[0].SessionID != "" {
+		t.Fatalf("expected default lead kept with empty session after dismiss/reset, got %+v", after.Members)
+	}
+	// Hiring and explicitly dismissing a developer removes them.
+	dev, err := o.HireMember(proj.ID, "developer", "Dev 1", "agy", "gemini-4-neon-high", "web", "team-lead")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, resetOnly, err := o.DismissMember(proj.ID, dev.ID); err != nil || resetOnly {
+		t.Fatalf("DismissMember(dev) = (%v, %v)", resetOnly, err)
+	}
+	after, _ = o.GetProject(proj.ID)
+	if len(after.Members) != 1 {
+		t.Fatalf("expected developer removed after dismiss, got %+v", after.Members)
 	}
 }
 
@@ -59,123 +100,6 @@ func TestUpdateAgyLastReplyBroadcastsMainAndRejectsStaleTurn(t *testing.T) {
 	}
 	if o.UpdateAgyLastReply("antigravity:reply-test", path, "stale reply", turnEndAt) {
 		t.Fatal("reply from an earlier turn updated the session")
-	}
-}
-
-func TestOfficeHiredSessionMetadataIsTrustedOnly(t *testing.T) {
-	o := NewOffice(120, nil, nil, nil)
-	if _, msg := o.IngestEvent(map[string]any{"type": "session_started", "sessionId": "hired-session"}); msg != "" {
-		t.Fatal(msg)
-	}
-	o.SetOfficeHiredSessions(map[string]bool{"hired-session": true})
-	if got := o.SessionsListFor(false, true)[0].OfficeHired; !got {
-		t.Fatal("trusted session list omitted officeHired")
-	}
-	if got := o.SessionsListFor(true, false)[0].OfficeHired; got {
-		t.Fatal("untrusted session list exposed officeHired")
-	}
-	snapshot := o.BuildSnapshot(false, "")
-	if got := RedactForReadOnly(snapshot).(map[string]any)["sessions"].([]any)[0].(map[string]any); got["officeHired"] != nil {
-		t.Fatal("read-only snapshot exposed officeHired")
-	}
-}
-
-func TestSessionWorklaneIDsFollowLiveAssociation(t *testing.T) {
-	o := NewOffice(120, nil, nil, nil)
-	_, errText := o.IngestEvent(map[string]any{"type": "session_started", "sessionId": "local-session"})
-	if errText != "" {
-		t.Fatal(errText)
-	}
-	_, errText = o.IngestEvent(map[string]any{"type": "session_started", "sessionId": "remote-session", "origin": "companion"})
-	if errText != "" {
-		t.Fatal(errText)
-	}
-	o.SetSessionWorklaneIDs(map[string]string{"local-session": "wl_01234567-89ab-cdef-0123-456789abcdef", "remote-session": "wl_11234567-89ab-cdef-0123-456789abcdef"})
-	got := map[string]string{}
-	for _, session := range o.SessionsList(false) {
-		got[session.ID] = session.WorklaneID
-	}
-	if got["local-session"] != "wl_01234567-89ab-cdef-0123-456789abcdef" || got["remote-session"] != "" {
-		t.Fatalf("initial associations = %#v", got)
-	}
-	o.SetSessionWorklaneIDs(nil)
-	for _, session := range o.SessionsList(false) {
-		if session.ID == "local-session" && session.WorklaneID != "" {
-			t.Fatalf("closed lane association remained: %q", session.WorklaneID)
-		}
-	}
-}
-
-func TestSessionStartedPublishesKnownWorklaneAndRestoresIt(t *testing.T) {
-	var events []any
-	o := NewOffice(120, nil, nil, func(event any) { events = append(events, event) })
-	lane := "wl_01234567-89ab-cdef-0123-456789abcdef"
-	o.WorklaneFor = func(string) string { return lane }
-	for _, sid := range []string{"hook-session", "codex:thread-id"} {
-		_, msg := o.IngestEvent(map[string]any{"type": "session_started", "sessionId": sid, "worklaneId": lane})
-		if msg != "" {
-			t.Fatal(msg)
-		}
-		published := events[len(events)-1].(map[string]any)
-		if published["type"] != "session_started" || published["worklaneId"] != lane {
-			t.Fatalf("session_started event for %s omitted worklane: %#v", sid, published)
-		}
-		var found bool
-		for _, session := range o.SessionsList(false) {
-			if session.ID == sid {
-				found = true
-				if session.WorklaneID != lane {
-					t.Fatalf("session %s worklane=%q", sid, session.WorklaneID)
-				}
-			}
-		}
-		if !found {
-			t.Fatalf("session %s missing after start", sid)
-		}
-		_, _ = o.IngestEvent(map[string]any{"type": "session_ended", "sessionId": sid})
-		_, msg = o.IngestEvent(map[string]any{"type": "session_started", "sessionId": sid, "worklaneId": lane})
-		if msg != "" {
-			t.Fatalf("restored session %s: error=%q", sid, msg)
-		}
-		published = events[len(events)-1].(map[string]any)
-		if published["type"] != "session_started" || published["worklaneId"] != lane {
-			t.Fatalf("restored session %s event omitted worklane: %#v", sid, published)
-		}
-	}
-}
-
-func TestSnapshotOnlyPublishesWorklaneIDToTrustedClients(t *testing.T) {
-	o := NewOffice(120, nil, nil, nil)
-	if _, msg := o.IngestEvent(map[string]any{"type": "session_started", "sessionId": "snapshot-session"}); msg != "" {
-		t.Fatal(msg)
-	}
-	o.SetSessionWorklaneIDs(map[string]string{"snapshot-session": "wl_01234567-89ab-cdef-0123-456789abcdef"})
-	readOnly := o.BuildSnapshot(false, "")
-	readOnlySessions := readOnly["sessions"].([]Session)
-	if len(readOnlySessions) != 1 || readOnlySessions[0].WorklaneID != "" {
-		t.Fatalf("read-only snapshot exposed Worklane ID: %#v", readOnlySessions)
-	}
-	trusted := o.BuildSnapshot(true, "ui-token")
-	trustedSessions := trusted["sessions"].([]Session)
-	if len(trustedSessions) != 1 || trustedSessions[0].WorklaneID != "wl_01234567-89ab-cdef-0123-456789abcdef" {
-		t.Fatalf("trusted snapshot missed Worklane ID: %#v", trustedSessions)
-	}
-}
-
-func TestReadOnlyRedactionHidesWorklaneMetadata(t *testing.T) {
-	got := RedactForReadOnly(map[string]any{"type": "snapshot", "uiToken": "secret", "worklanes": []any{map[string]any{"id": "wl", "room": "private · project"}}, "sessions": []any{map[string]any{"id": "s", "worklaneId": "wl"}}}).(map[string]any)
-	if _, ok := got["worklanes"]; ok {
-		t.Fatal("read-only snapshot included Worklane catalogue")
-	}
-	sessions := got["sessions"].([]any)
-	if _, ok := sessions[0].(map[string]any)["worklaneId"]; ok {
-		t.Fatal("read-only session included Worklane ID")
-	}
-	if _, ok := got["uiToken"]; ok {
-		t.Fatal("read-only snapshot included UI token")
-	}
-	if RedactForReadOnly(map[string]any{"type": "worklanes", "worklanes": []any{}}) != nil {
-		t.Fatal("read-only update was not suppressed")
 	}
 }
 
@@ -289,50 +213,6 @@ func TestInspectCodexMainShowsAsyncQuestionsOnlyWithTextAccess(t *testing.T) {
 	if len(main.AsyncQuestions) != 1 || main.AsyncQuestions[0].Question != "Which route?" || len(main.AsyncQuestions[0].Options) != 2 {
 		t.Fatalf("async questions = %+v", main.AsyncQuestions)
 	}
-}
-
-func TestControllableSessionsTrackLocalRemoteAndDisconnect(t *testing.T) {
-	var broadcasts []map[string]any
-	o := NewOffice(120, nil, nil, func(value any) {
-		if event, ok := value.(map[string]any); ok {
-			broadcasts = append(broadcasts, event)
-		}
-	})
-	o.SetLocalControllableSessions(map[string]string{"local-s1": "pn_12345678-1234-1234-1234-123456789abc"})
-	if _, errMsg := o.IngestEvent(map[string]any{"type": "session_started", "sessionId": "local-s1"}); errMsg != "" {
-		t.Fatal(errMsg)
-	}
-	if got := sessionControllable(o.SessionsList(false), "local-s1"); !got {
-		t.Fatal("local Zentty session was not marked controllable")
-	}
-	o.SetLocalControllableSessions(nil)
-	if got := sessionControllable(o.SessionsList(false), "local-s1"); got {
-		t.Fatal("local session remained controllable after pane disappeared")
-	}
-	if len(broadcasts) == 0 || broadcasts[len(broadcasts)-1]["type"] != "session_registry" || broadcasts[len(broadcasts)-1]["controllable"] != false {
-		t.Fatalf("control removal broadcast = %#v", broadcasts)
-	}
-
-	if _, errMsg := o.IngestEvent(map[string]any{"type": "session_started", "sessionId": "work/codex:remote-1", "origin": "work", "client": "codex"}); errMsg != "" {
-		t.Fatal(errMsg)
-	}
-	o.SetRemoteControllableSessions("work", []string{"evil/codex:remote-1", "work/other/nested", "work/codex:remote-1"})
-	if got := sessionControllable(o.SessionsList(false), "work/codex:remote-1"); !got {
-		t.Fatal("own-origin companion session was not marked controllable")
-	}
-	o.ClearRemoteControllableSessions("work")
-	if got := sessionControllable(o.SessionsList(false), "work/codex:remote-1"); got {
-		t.Fatal("remote session remained controllable after companion disconnect")
-	}
-}
-
-func sessionControllable(sessions []Session, id string) bool {
-	for _, session := range sessions {
-		if session.ID == id {
-			return session.Controllable
-		}
-	}
-	return false
 }
 
 func TestSessionMentionNamesAreDerivedForListsSnapshotsAndEvents(t *testing.T) {
@@ -921,16 +801,6 @@ func TestHandleAgyLogEntrySurfacingAndResolved(t *testing.T) {
 	if sess.Main.State != "needs-you" || sess.Main.NeedsYou == nil || sess.Main.NeedsYou.Kind != "permission" {
 		t.Fatalf("expected non-answerable permission hand, got %+v", sess.Main)
 	}
-
-	// A detected screen menu is cleared by the corresponding resolved log line.
-	office.SetScreenMenu("antigravity:c-log", &ScreenMenu{
-		Kind: "agy-permission", Question: "Grant requested permission?",
-		Options: []ScreenMenuOption{{Key: "1", Label: "Yes", Safe: true}},
-	})
-	sess = office.SessionsList(true)[0]
-	if sess.Main.NeedsYou == nil || sess.Main.NeedsYou.Kind != "screen-menu" {
-		t.Fatalf("expected screen-menu before resolution, got %+v", sess.Main)
-	}
 	office.HandleAgyLogEntry(agy.LogEntry{Kind: "resolved", ConversationID: "c-log", Step: 42})
 	sess = office.SessionsList(true)[0]
 	if sess.Main.State != "working" || sess.Main.NeedsYou != nil {
@@ -1096,5 +966,89 @@ func TestInspectTranscriptStatsAndHookPrecedence(t *testing.T) {
 	if *agent.Tokens != 0 || *agent.DurationMs != 1500 || *agent.ToolUses != 2 ||
 		agent.Model != "claude-reported" || worker["derived"] != nil {
 		t.Fatalf("reported worker stats = %+v, derived = %v", agent, worker["derived"])
+	}
+}
+
+func TestAntigravityDeduplicatesRepeatedPromptInTurn(t *testing.T) {
+	var promptEvents []map[string]any
+	o := NewOffice(120, nil, nil, func(event any) {
+		if m, ok := event.(map[string]any); ok && m["type"] == "session_prompt" {
+			promptEvents = append(promptEvents, m)
+		}
+	})
+	ingest := func(ev map[string]any) {
+		t.Helper()
+		if _, err := o.IngestEvent(ev); err != "" {
+			t.Fatal(err)
+		}
+	}
+	countFor := func(sid string) int {
+		n := 0
+		for _, ev := range promptEvents {
+			if ev["sessionId"] == sid {
+				n++
+			}
+		}
+		return n
+	}
+
+	agySID := "antigravity:dedup-test"
+	ingest(map[string]any{"type": "session_started", "sessionId": agySID, "client": "antigravity"})
+	ingest(map[string]any{"type": "session_prompt", "sessionId": agySID, "client": "antigravity", "text": "fix claude"})
+	ingest(map[string]any{"type": "agent_working", "sessionId": agySID, "client": "antigravity", "status": "thinking"})
+	ingest(map[string]any{"type": "session_prompt", "sessionId": agySID, "client": "antigravity", "text": "fix claude"})
+	if got := countFor(agySID); got != 1 {
+		t.Fatalf("repeated prompt in same turn: got %d broadcasts, want 1", got)
+	}
+
+	// A different prompt mid-turn broadcasts and becomes the active prompt.
+	ingest(map[string]any{"type": "session_prompt", "sessionId": agySID, "client": "antigravity", "text": "also check logs"})
+	ingest(map[string]any{"type": "session_prompt", "sessionId": agySID, "client": "antigravity", "text": "also check logs"})
+	if got := countFor(agySID); got != 2 {
+		t.Fatalf("mid-turn changed prompt + repeat: got %d broadcasts, want 2", got)
+	}
+
+	// session_turn_end clears the active turn prompt.
+	ingest(map[string]any{"type": "session_turn_end", "sessionId": agySID, "client": "antigravity"})
+	ingest(map[string]any{"type": "session_prompt", "sessionId": agySID, "client": "antigravity", "text": "also check logs"})
+	if got := countFor(agySID); got != 3 {
+		t.Fatalf("after session_turn_end: got %d broadcasts, want 3", got)
+	}
+
+	// session_error clears the active turn prompt.
+	ingest(map[string]any{"type": "session_error", "sessionId": agySID, "client": "antigravity", "error": "boom"})
+	ingest(map[string]any{"type": "session_prompt", "sessionId": agySID, "client": "antigravity", "text": "also check logs"})
+	if got := countFor(agySID); got != 4 {
+		t.Fatalf("after session_error: got %d broadcasts, want 4", got)
+	}
+
+	// NoteSessionInterrupted clears the active turn prompt.
+	o.NoteSessionInterrupted(agySID)
+	ingest(map[string]any{"type": "session_prompt", "sessionId": agySID, "client": "antigravity", "text": "also check logs"})
+	if got := countFor(agySID); got != 5 {
+		t.Fatalf("after NoteSessionInterrupted: got %d broadcasts, want 5", got)
+	}
+
+	// Deduplication still compares rawText when LogPrompts is "off".
+	o.mu.Lock()
+	o.settings.LogPrompts = "off"
+	o.mu.Unlock()
+	ingest(map[string]any{"type": "session_turn_end", "sessionId": agySID, "client": "antigravity"})
+	ingest(map[string]any{"type": "session_prompt", "sessionId": agySID, "client": "antigravity", "text": "secret prompt"})
+	ingest(map[string]any{"type": "session_prompt", "sessionId": agySID, "client": "antigravity", "text": "secret prompt"})
+	if got := countFor(agySID); got != 6 {
+		t.Fatalf("with LogPrompts=off: got %d broadcasts, want 6", got)
+	}
+	if lastText := promptEvents[len(promptEvents)-1]["text"]; lastText != "" {
+		t.Fatalf("with LogPrompts=off: got text %q, want empty", lastText)
+	}
+
+	// Non-antigravity sessions are not deduplicated.
+	claudeSID := "claude:no-dedup-test"
+	ingest(map[string]any{"type": "session_started", "sessionId": claudeSID, "client": "claude"})
+	ingest(map[string]any{"type": "session_prompt", "sessionId": claudeSID, "client": "claude", "text": "retry"})
+	ingest(map[string]any{"type": "session_prompt", "sessionId": claudeSID, "client": "claude", "text": "retry"})
+	if got := countFor(claudeSID); got != 2 {
+		t.Fatalf("non-antigravity repeated prompt: got %d broadcasts, want 2", got)
 	}
 }

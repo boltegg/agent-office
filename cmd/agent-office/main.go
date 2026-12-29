@@ -26,46 +26,15 @@ import (
 	"github.com/alexpalyan/agent-office/internal/authdb"
 	"github.com/alexpalyan/agent-office/internal/chat"
 	"github.com/alexpalyan/agent-office/internal/config"
-	"github.com/alexpalyan/agent-office/internal/control"
 	"github.com/alexpalyan/agent-office/internal/hire"
 	"github.com/alexpalyan/agent-office/internal/hook"
 	"github.com/alexpalyan/agent-office/internal/i18n"
 	"github.com/alexpalyan/agent-office/internal/server"
 	"github.com/alexpalyan/agent-office/internal/state"
-	"github.com/alexpalyan/agent-office/internal/stateclient"
 	"github.com/alexpalyan/agent-office/internal/statedb"
-	"github.com/alexpalyan/agent-office/internal/zentty"
+	"github.com/alexpalyan/agent-office/internal/team"
 	"github.com/alexpalyan/agent-office/web"
 )
-
-// prepareWorklaneCatalog blocks on the initial probe and installs the lookup
-// before restore starts creating sessions.
-func prepareWorklaneCatalog(ctx context.Context, office *state.Office, catalog *zentty.WorklaneCatalog, restore func()) {
-	catalog.Refresh(ctx)
-	office.WorklaneFor = func(sessionID string) string {
-		return catalog.SessionAssociations()[sessionID]
-	}
-	office.SetSessionWorklaneIDs(catalog.SessionAssociations())
-	if restore != nil {
-		restore()
-	}
-}
-
-func setDBPaneSource(db *statedb.DB) {
-	zentty.SetPaneSource(db.PaneSource())
-}
-
-func setClientPaneSource(homeDir string) error {
-	client, err := stateclient.New(homeDir, 0)
-	if err != nil {
-		return err
-	}
-	if _, err = client.ListPanes("", ""); err != nil {
-		return err
-	}
-	zentty.SetPaneSource(client.PaneSource())
-	return nil
-}
 
 func preparePromptQueue(db *statedb.DB) (*chat.PromptQueue, error) {
 	pq := chat.NewPromptQueue(db)
@@ -119,22 +88,10 @@ func main() {
 		runPromptClaim(os.Args[2:])
 	case "mod-ping":
 		runModPing(os.Args[2:])
-	case "hire-run":
-		runHireRunner(os.Args[2:])
-	case "hire":
-		runHireCLI(os.Args[2:])
-	case "rehire":
-		runRehireCLI(os.Args[2:])
-	case "wait":
-		runWaitCLI(os.Args[2:])
-	case "answer":
-		runAnswerCLI(os.Args[2:])
-	case "interrupt":
-		runInterruptCLI(os.Args[2:])
-	case "dismiss":
-		runDismissCLI(os.Args[2:])
-	case "hired":
-		runHiredCLI(os.Args[2:])
+	case "project":
+		runProjectCLI(os.Args[2:])
+	case "team":
+		runTeamCLI(os.Args[2:])
 	case "--version", "-v", "version":
 		fmt.Println(config.Version)
 	case "--help", "-h", "help":
@@ -157,87 +114,10 @@ func printUsage() {
 	fmt.Println("  agent-office hook <claude|codex|antigravity|gemini> [<Event>]")
 	fmt.Println("  agent-office status-line [--subagents]")
 	fmt.Println("  agent-office prompt-claim")
-	fmt.Println("  agent-office hire-run --home <absolute-path> --port <1-65535> <launch-id>")
-	fmt.Println("  agent-office hire [options] <task> | --list")
-	fmt.Println("  agent-office rehire <paneId>")
-	fmt.Println("  agent-office wait <paneId> [--for states] [--timeout duration] [--tail lines]")
-	fmt.Println("  agent-office answer <paneId> --prompt <id> <n> [text] | -- <text>")
-	fmt.Println("  agent-office answer <paneId> --interrupt [--timeout duration] -- <text>")
-	fmt.Println("  agent-office interrupt <paneId> [--timeout duration]")
-	fmt.Println("  agent-office dismiss <paneId>")
-	fmt.Println("  agent-office hired")
+	fmt.Println("  agent-office project <list|add|archive> ...")
+	fmt.Println("  agent-office team <roster|hire|assign|status|wait|dismiss> --project <id> ...")
 	fmt.Println("  agent-office mod-ping")
 	fmt.Println("  agent-office --version")
-}
-
-func processAgyLogEntry(
-	office *state.Office,
-	entry agy.LogEntry,
-	inspect func(context.Context, string) (*control.ScreenMenu, control.Result),
-) {
-	if office == nil {
-		return
-	}
-	office.HandleAgyLogEntry(entry)
-	switch entry.Kind {
-	case "surfacing":
-		sessionID := office.AgySessionForSurfacing(entry.Step)
-		if sessionID == "" || inspect == nil {
-			return
-		}
-		go inspectAgyMenuWithRetries(office, sessionID, inspect)
-	case "resolved":
-		if entry.ConversationID != "" {
-			office.SetScreenMenu(agy.SessionPrefix+entry.ConversationID, nil)
-		}
-	}
-}
-
-const (
-	agyMenuInspectAttempts = 5
-	agyMenuInspectTimeout  = 750 * time.Millisecond
-	agyMenuInspectPause    = 300 * time.Millisecond
-)
-
-func inspectAgyMenuWithRetries(
-	office *state.Office,
-	sessionID string,
-	inspect func(context.Context, string) (*control.ScreenMenu, control.Result),
-) {
-	for attempt := 0; attempt < agyMenuInspectAttempts; attempt++ {
-		if !agySurfacingPending(office, sessionID) {
-			return
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), agyMenuInspectTimeout)
-		menu, result := inspect(ctx, sessionID)
-		cancel()
-		if result.OK && menu != nil {
-			if !agySurfacingPending(office, sessionID) {
-				return
-			}
-			options := make([]state.ScreenMenuOption, 0, len(menu.Options))
-			for _, option := range menu.Options {
-				options = append(options, state.ScreenMenuOption{
-					Key: option.Key, Label: option.Label, Shortcut: option.Shortcut,
-					Safe: option.Safe, Selected: option.Selected,
-				})
-			}
-			office.SetScreenMenu(sessionID, &state.ScreenMenu{Kind: menu.Kind, Question: menu.Question, Options: options})
-			return
-		}
-		if attempt+1 < agyMenuInspectAttempts {
-			time.Sleep(agyMenuInspectPause)
-		}
-	}
-}
-
-func agySurfacingPending(office *state.Office, sessionID string) bool {
-	for _, session := range office.SessionsList(false) {
-		if session.ID == sessionID {
-			return session.State == "active" && session.Main.NeedsYou != nil && session.Main.NeedsYou.Kind == "permission"
-		}
-	}
-	return false
 }
 
 func runHook(args []string) {
@@ -245,7 +125,6 @@ func runHook(args []string) {
 		return
 	}
 	c := hook.NewClient(hook.DefaultHomeDir(), hook.PortFromEnv())
-	c.UpdateHiredTranscript = func(paneID, path string) bool { return hire.UpdateHiredTranscriptPath(c.HomeDir, paneID, path) }
 	tool := args[0]
 	event := ""
 	if len(args) > 1 {
@@ -301,25 +180,6 @@ func runModPing(args []string) {
 	}
 }
 
-func runHireRunner(args []string) {
-	if home, id, err := hire.ParseLocalRunnerArgs(args); err == nil {
-		if err := hire.RunLocal(home, id); err != nil {
-			fmt.Fprintf(os.Stderr, "hire-run failed: %v\n", err)
-			os.Exit(1)
-		}
-		return
-	}
-	homeDir, port, launchID, err := hire.ParseRunnerArgs(args)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "Usage: agent-office hire-run --home <absolute-path> --port <1-65535> <launch-id>")
-		os.Exit(2)
-	}
-	if err := hire.Run(homeDir, port, launchID); err != nil {
-		fmt.Fprintf(os.Stderr, "hire-run failed: %v\n", err)
-		os.Exit(1)
-	}
-}
-
 func runRotateToken(args []string) {
 	fsFlags := flag.NewFlagSet("rotate-token", flag.ExitOnError)
 	force := fsFlags.Bool("force", false, "Delete auth-token even if the server is running")
@@ -360,8 +220,6 @@ func runStart(args []string) {
 		log.Fatalf("Failed to open state.db: %v", err)
 	}
 	defer stateDB.Close()
-	pruneEndedHired(stateDB)
-	setDBPaneSource(stateDB)
 
 	recap, err := state.NewRecap(chatDB.Raw())
 	if err != nil {
@@ -379,6 +237,9 @@ func runStart(args []string) {
 	}
 
 	office := state.NewOffice(staleMin, i18nStore, recap, hub.Broadcast)
+	if err := office.AttachStateDB(stateDB); err != nil {
+		log.Fatalf("Failed to attach state.db projects: %v", err)
+	}
 	if err := office.Status.BindUsageDB(stateDB); err != nil {
 		log.Fatalf("Failed to bind subscription limits to state.db: %v", err)
 	}
@@ -402,6 +263,7 @@ func runStart(args []string) {
 		transcriptRoots = append(transcriptRoots,
 			filepath.Join(uh, ".codex", "sessions"),
 			filepath.Join(uh, ".gemini", "antigravity-cli", "brain"),
+			filepath.Join(uh, ".gemini", "antigravity", "brain"),
 		)
 	}
 	office.ConfigureStorage(rt.HomeDir, transcriptRoots, chatDB, pq)
@@ -417,18 +279,8 @@ func runStart(args []string) {
 	if err != nil {
 		log.Fatalf("Failed to locate Agent Office executable: %v", err)
 	}
-	if err := hire.Cleanup(rt.HomeDir, time.Now()); err != nil {
-		log.Printf("[hire] could not clean old temporary files")
-	}
-	worklaneCatalog := zentty.NewWorklaneCatalog(rt.HomeDir, nil)
-	hireService := hire.NewService(rt.HomeDir, binPath, rt.Port, hire.Dependencies{
-		Target: func(ctx context.Context, worklaneID string) (hire.Focus, error) {
-			if !worklaneCatalog.Has(worklaneID) {
-				return hire.Focus{}, &hire.FocusError{Code: "worklane-closed"}
-			}
-			return hire.FindWorklane(ctx, rt.HomeDir, worklaneID, nil)
-		},
-	})
+	hireService := hire.NewService(rt.HomeDir, hire.Dependencies{})
+	teamRunner := team.NewRunner(rt.HomeDir, binPath, rt.Port, office, hireService)
 
 	office.Health = state.NewHealth(
 		config.Version,
@@ -441,14 +293,10 @@ func runStart(args []string) {
 	)
 	defer office.Health.Stop()
 
-	var startRegistry func()
 	if claudeDir != "" {
 		regDir := filepath.Join(claudeDir, "sessions")
 		office.Registry = state.NewRegistryWatcher(regDir, office.ApplyRegistry)
-		startRegistry = func() { office.Registry.Start(2 * time.Second) }
-	}
-	prepareWorklaneCatalog(context.Background(), office, worklaneCatalog, startRegistry)
-	if startRegistry != nil {
+		office.Registry.Start(2 * time.Second)
 		defer office.Registry.Stop()
 	}
 	if claudeDir != "" {
@@ -489,7 +337,7 @@ func runStart(args []string) {
 	}
 	if agyLogDir != "" {
 		var logWatcher agy.LogSource = agy.NewLogWatcher(agyLogDir, office.HasActiveAgy, func(entry agy.LogEntry) {
-			processAgyLogEntry(office, entry, control.InspectAgyMenu)
+			office.HandleAgyLogEntry(entry)
 		})
 		logWatcher.Start(agy.DefaultLogPoll)
 		defer logWatcher.Stop()
@@ -507,15 +355,14 @@ func runStart(args []string) {
 	}
 
 	srv := server.New(rt, uiFS, server.Options{
-		Tokens:    tokens,
-		Clients:   clientStore,
-		Office:    office,
-		Hub:       hub,
-		Hire:      hireService,
-		Worklanes: worklaneCatalog,
-		StateDB:   stateDB,
+		Tokens:  tokens,
+		Clients: clientStore,
+		Office:  office,
+		Hub:     hub,
+		Hire:    hireService,
+		Team:    teamRunner,
+		StateDB: stateDB,
 	})
-	office.SetSessionWorklaneIDs(worklaneCatalog.SessionAssociations())
 	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
 		srv.SetBoundPort(tcpAddr.Port)
 	}
@@ -538,58 +385,6 @@ func runStart(args []string) {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	go worklaneCatalog.Run(ctx)
-
-	go func() {
-		ticker := time.NewTicker(10 * time.Second)
-		defer ticker.Stop()
-		for {
-			live := zentty.LivePanes(ctx, filepath.Join(rt.HomeDir, zentty.DirName))
-			office.SetLocalControllableSessions(live)
-			pending := make(map[string]bool)
-			for _, permission := range office.Perms.Pending() {
-				pending[permission.SessionID] = true
-			}
-			for _, session := range office.SessionsList(false) {
-				if (session.Client != "codex" && session.Client != "antigravity") || !session.Controllable || session.Origin != "" {
-					continue
-				}
-				if pending[session.ID] {
-					office.SetScreenMenu(session.ID, nil)
-					continue
-				}
-				if _, ok := live[session.ID]; !ok {
-					office.SetScreenMenu(session.ID, nil)
-					continue
-				}
-				var menu *control.ScreenMenu
-				var result control.Result
-				if session.Client == "antigravity" {
-					menu, result = control.InspectAgyMenu(ctx, session.ID)
-				} else {
-					needsYouKind := ""
-					if session.Main.NeedsYou != nil {
-						needsYouKind = session.Main.NeedsYou.Kind
-					}
-					menu, result = control.InspectCodexMenu(ctx, session.ID, control.Request{SessionState: session.Main.State, NeedsYouKind: needsYouKind, LastTurnEndAt: session.Main.LastTurnEndAt})
-				}
-				if result.OK && menu != nil {
-					options := make([]state.ScreenMenuOption, 0, len(menu.Options))
-					for _, option := range menu.Options {
-						options = append(options, state.ScreenMenuOption{Key: option.Key, Label: option.Label, Shortcut: option.Shortcut, Safe: option.Safe, Selected: option.Selected})
-					}
-					office.SetScreenMenu(session.ID, &state.ScreenMenu{Kind: menu.Kind, Question: menu.Question, Options: options})
-				} else {
-					office.SetScreenMenu(session.ID, nil)
-				}
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-			}
-		}
-	}()
 
 	// Stale sweep & agy presence ticker.
 	go func() {
@@ -598,7 +393,6 @@ func runStart(args []string) {
 		for {
 			select {
 			case <-ticker.C:
-				pruneEndedHired(stateDB)
 				office.SweepStale()
 				office.SweepDeadPIDs(srv.CompanionOnline, nil)
 				if presenceSource != nil {

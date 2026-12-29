@@ -4,8 +4,10 @@ import { cleanup, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import RoomSwitcher from '../src/components/RoomSwitcher'
 import { switcherModel } from '../src/roomSwitcher'
+import { buildRoomCatalog } from '../src/roomCatalog'
 import { openRoomSet } from '../src/roomAccess'
 import { OFFICE_ROOM } from '../src/rooms'
+import { projectRoomId } from '../src/roomCatalog'
 
 vi.mock('../src/i18n', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/i18n')>()
@@ -14,28 +16,30 @@ vi.mock('../src/i18n', async importOriginal => {
 
 afterEach(cleanup)
 
-describe('RoomSwitcher Worklane squares', () => {
-  it('puts Worklanes and physical rooms in one row, with compact visible labels and full accessible names', () => {
+describe('RoomSwitcher project squares', () => {
+  it('puts projects and physical rooms in one row, with project names visible and cwd in tooltip', () => {
+    const projects = [{ id: 'proj-a', name: 'Design', cwd: '/work/design', order: 3, defaultAgent: 'agy', defaultModel: 'gemini-4-neon-high', members: [] }]
+    const catalog = buildRoomCatalog(projects)
     const rooms = switcherModel([], {
-      open: openRoomSet(undefined, true),
+      open: new Set([...openRoomSet(undefined, true), projectRoomId('proj-a')]),
       view: OFFICE_ROOM,
-      worklanes: [{ id: 'lane-a', order: 3, isFocused: false, room: 'Design · client', paneCount: 1 }],
+      projects,
+      roomCatalog: catalog,
     })
-    render(<RoomSwitcher rooms={rooms} onSelect={vi.fn()} onSelectWorklane={vi.fn()} />)
+    render(<RoomSwitcher rooms={rooms} onSelect={vi.fn()} onSelectProject={vi.fn()} onAddProject={vi.fn()} />)
 
     const row = screen.getByTestId('room-switcher').querySelector('.plan-row')!
-    expect(row.querySelectorAll('.plan-room')).toHaveLength(rooms.filter(room => room.place === 'room').length)
-    expect(screen.queryByRole('group', { name: 'worklane-row' })).toBeNull()
-    const lane = screen.getByRole('button', { name: /Room 3, Design · client/ })
-    expect(lane.querySelector('.plan-name')?.textContent).toBe('Room 3')
-    expect(lane.getAttribute('title')).toContain('Design · client')
-    expect(row.contains(lane)).toBe(true)
+    expect(row.querySelectorAll('.plan-room')).toHaveLength(rooms.filter(room => room.place === 'room').length + 1)
+    const proj = screen.getByRole('button', { name: /Design, \/work\/design/ })
+    expect(proj.querySelector('.plan-name')?.textContent).toBe('Design')
+    expect(proj.getAttribute('title')).toContain('/work/design')
+    expect(row.contains(proj)).toBe(true)
+    expect(screen.getByTestId('add-project-button')).toBeTruthy()
   })
 
-  it('renders the unchanged physical room row when Zentty has no Worklanes', () => {
+  it('renders the physical room row when there are no projects', () => {
     const rooms = switcherModel([], { open: openRoomSet(undefined, true), view: OFFICE_ROOM })
-    render(<RoomSwitcher rooms={rooms} onSelect={vi.fn()} onSelectWorklane={vi.fn()} />)
+    render(<RoomSwitcher rooms={rooms} onSelect={vi.fn()} onSelectProject={vi.fn()} />)
     expect(screen.getAllByRole('button', { name: /people|empty/ })).toHaveLength(rooms.length)
-    expect(screen.queryByText(/Openspace/i)).toBeNull()
   })
 })

@@ -1,23 +1,31 @@
 import { describe, expect, it } from 'vitest'
 import { OFFICE_ROOM, ROOMS } from '../src/rooms'
-import { buildRoomCatalog, getRoom, pruneRoomCatalog, worklaneRoomId } from '../src/roomCatalog'
-import type { WorklaneInfo } from '../src/types'
+import { buildRoomCatalog, getRoom, pruneRoomCatalog, projectRoomId } from '../src/roomCatalog'
+import type { ProjectInfo } from '../src/types'
 
-const lane = (id: string, order: number): WorklaneInfo => ({ id, order, isFocused: false, room: `Project ${order}`, paneCount: 1 })
+const proj = (id: string, order: number): ProjectInfo => ({
+  id,
+  name: `Project ${order}`,
+  cwd: `/tmp/project-${order}`,
+  order,
+  defaultAgent: 'agy',
+  defaultModel: 'gemini-4-neon-high',
+  members: [],
+})
 
-describe('Worklane room catalog', () => {
-  it('preserves room object identity when the Worklane catalog is unchanged', () => {
-    const first = buildRoomCatalog([lane('wl-a', 1), lane('wl-b', 2)])
-    const second = buildRoomCatalog([lane('wl-a', 1), lane('wl-b', 2)], first)
-    expect(second.get(worklaneRoomId('wl-a'))).toBe(first.get(worklaneRoomId('wl-a')))
-    expect(second.get(worklaneRoomId('wl-b'))).toBe(first.get(worklaneRoomId('wl-b')))
+describe('Project room catalog', () => {
+  it('preserves room object identity when the project catalog is unchanged', () => {
+    const first = buildRoomCatalog([proj('p-a', 1), proj('p-b', 2)])
+    const second = buildRoomCatalog([proj('p-a', 1), proj('p-b', 2)], first)
+    expect(second.get(projectRoomId('p-a'))).toBe(first.get(projectRoomId('p-a')))
+    expect(second.get(projectRoomId('p-b'))).toBe(first.get(projectRoomId('p-b')))
   })
 
   it('creates independent physical rooms from the immutable office template', () => {
-    const catalog = buildRoomCatalog([lane('wl-a', 1), lane('wl-b', 2)])
-    const a = getRoom(worklaneRoomId('wl-a'), catalog)
-    const b = getRoom(worklaneRoomId('wl-b'), catalog)
-    expect(a).toMatchObject({ id: 'worklane:wl-a', worklaneId: 'wl-a', name: 'Room 1', description: 'Project 1' })
+    const catalog = buildRoomCatalog([proj('p-a', 1), proj('p-b', 2)])
+    const a = getRoom(projectRoomId('p-a'), catalog)
+    const b = getRoom(projectRoomId('p-b'), catalog)
+    expect(a).toMatchObject({ id: 'project:p-a', projectId: 'p-a', name: 'Project 1', description: '/tmp/project-1' })
     expect(a.furniture).toEqual(ROOMS[OFFICE_ROOM].furniture)
     expect(a.agentSpots).toEqual(ROOMS[OFFICE_ROOM].agentSpots)
     expect(a.furniture).not.toBe(ROOMS[OFFICE_ROOM].furniture)
@@ -27,10 +35,10 @@ describe('Worklane room catalog', () => {
   })
 
   it('retains retired definitions until their room is empty', () => {
-    const old = buildRoomCatalog([lane('wl-a', 1)])
+    const old = buildRoomCatalog([proj('p-a', 1)])
     const retired = buildRoomCatalog([], old)
-    expect(retired.has(worklaneRoomId('wl-a'))).toBe(true)
-    expect(pruneRoomCatalog(retired, new Set(), new Set()).has(worklaneRoomId('wl-a'))).toBe(false)
-    expect(pruneRoomCatalog(retired, new Set(), new Set([worklaneRoomId('wl-a')])).has(worklaneRoomId('wl-a'))).toBe(true)
+    expect(retired.has(projectRoomId('p-a'))).toBe(true)
+    expect(pruneRoomCatalog(retired, new Set(), new Set()).has(projectRoomId('p-a'))).toBe(false)
+    expect(pruneRoomCatalog(retired, new Set(), new Set([projectRoomId('p-a')])).has(projectRoomId('p-a'))).toBe(true)
   })
 })

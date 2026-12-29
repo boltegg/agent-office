@@ -7,6 +7,8 @@ import { describe, expect, it } from 'vitest'
 import {
   readSound, saveVolume, saveMuted, readAmbience, saveAmbience, AMBIENCE_KEY, readSeasonPreference, saveSeasonPreference, seasonFromUrl,
   readShowToolCalls, saveShowToolCalls, CHAT_TOOL_CALLS_KEY,
+  readIncidentsEnabled, saveIncidentsEnabled, INCIDENTS_KEY,
+  readRandomEventsEnabled, saveRandomEventsEnabled, RANDOM_EVENTS_KEY,
   readDayNightMode, saveDayNightMode, DEFAULT_VOLUME, VOLUME_KEY, MUTED_KEY, SEASON_KEY, DAY_NIGHT_KEY,
   SEASON_PREFERENCES, type PrefStorage,
 } from '../src/settings'
@@ -104,6 +106,31 @@ describe('chat tool calls', () => {
     expect(readShowToolCalls(blocked)).toBe(false)
     expect(readShowToolCalls(null)).toBe(false)
     expect(() => saveShowToolCalls(true, blocked)).not.toThrow()
+  })
+})
+
+describe('incidents and random office events', () => {
+  it('both default to off, round-trip cleanly, and tolerate blocked storage', () => {
+    const s = memory()
+    expect(readIncidentsEnabled(s)).toBe(false)
+    expect(readRandomEventsEnabled(s)).toBe(false)
+
+    saveIncidentsEnabled(true, s)
+    saveRandomEventsEnabled(true, s)
+    expect(s.data).toEqual({ [INCIDENTS_KEY]: '1', [RANDOM_EVENTS_KEY]: '1' })
+    expect(readIncidentsEnabled(s)).toBe(true)
+    expect(readRandomEventsEnabled(s)).toBe(true)
+
+    saveIncidentsEnabled(false, s)
+    saveRandomEventsEnabled(false, s)
+    expect(readIncidentsEnabled(s)).toBe(false)
+    expect(readRandomEventsEnabled(s)).toBe(false)
+
+    expect(readIncidentsEnabled(blocked)).toBe(false)
+    expect(readIncidentsEnabled(null)).toBe(false)
+    expect(readRandomEventsEnabled(blocked)).toBe(false)
+    expect(readRandomEventsEnabled(null)).toBe(false)
+    expect(() => { saveIncidentsEnabled(true, blocked); saveRandomEventsEnabled(true, blocked) }).not.toThrow()
   })
 })
 

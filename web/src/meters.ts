@@ -439,7 +439,20 @@ export function modelLabel(s: SessionStatus): string {
  * claude -p runs whose hooks already report, and the full installer next to
  * the plugin would deliver every event twice.
  */
-export const STATUS_LINE_INSTALL = 'npm run install-status-line'
+export const STATUS_LINE_INSTALL = 'agent-office install-hooks'
+
+/** Show the CLI hint banner when any session is transcript-estimated or plan limits are absent. */
+export function shouldShowCliHint(sessions: SessionStatus[], usageRows: UsageLimit[]): boolean {
+  return sessions.some(isEstimated) || usageRows.length === 0
+}
+
+/** Tooltip lines explaining what installing a CLI adds beyond transcript estimates. */
+export function cliHintTip(): string[] {
+  return [
+    t('ui.meters.cliHintTipHead'),
+    t('ui.meters.cliHintTipBody', { command: STATUS_LINE_INSTALL }),
+  ]
+}
 
 /** MEMORY estimated from the transcript: no status line reports for this session */
 export function isEstimated(s: SessionStatus): boolean {

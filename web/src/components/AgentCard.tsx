@@ -21,7 +21,7 @@ import {
 } from '../inspector'
 import { getUiToken, interruptSession, answerScreenMenu, steerCodexSession } from '../permissions'
 import { officeAuthHeaders } from '../officeAuth'
-import { dismissHiredAgent } from '../hire'
+import { dismissTeamMember } from '../hire'
 import { useT } from '../i18n'
 import { clientLabel } from '../tools'
 import { useServerSettings } from '../serverSettings'
@@ -53,6 +53,8 @@ const AgentCard: React.FC<AgentCardProps> = ({ agentId, agent, sessions = [], tr
   const [steerError, setSteerError] = useState('')
   const [dismissPending, setDismissPending] = useState(false)
   const [dismissError, setDismissError] = useState('')
+  const [confirmDismiss, setConfirmDismiss] = useState(false)
+  const confirmTimerRef = useRef<number | undefined>(undefined)
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
   // Top-left of the room, unless that would hide the character itself (the
@@ -67,7 +69,16 @@ const AgentCard: React.FC<AgentCardProps> = ({ agentId, agent, sessions = [], tr
   logPromptsRef.current = logPrompts
   useEffect(() => {
     setSide(cardSide(agentRef.current?.position.x))
+    setConfirmDismiss(false)
+    setDismissError('')
+    if (confirmTimerRef.current !== undefined) {
+      window.clearTimeout(confirmTimerRef.current)
+      confirmTimerRef.current = undefined
+    }
   }, [agentId])
+  useEffect(() => () => {
+    if (confirmTimerRef.current !== undefined) window.clearTimeout(confirmTimerRef.current)
+  }, [])
 
   // Fetch on open, then every INSPECT_POLL_MS; nothing runs once closed
   useEffect(() => {
@@ -152,13 +163,33 @@ const AgentCard: React.FC<AgentCardProps> = ({ agentId, agent, sessions = [], tr
   const name = tool ?? insp.name
   const mainState = session?.main?.state ?? insp.main?.state
   const canInterrupt = isMain && !!(session?.stoppable ?? session?.controllable) && mainState === 'working'
-  const canDismiss = isMain && trusted && session?.officeHired === true
-  const releaseHome = async () => {
-    if (!session || dismissPending) return
+  const memberId = agent?.memberId
+  const projectId = agent?.projectId
+  const isDefaultLead = agent?.isDefaultLead === true
+  const assignedScope = agent?.assignedScope
+  const canDismiss = trusted && Boolean(projectId && memberId)
+  const releaseMember = async () => {
+    if (!projectId || !memberId || dismissPending) return
+    if (!confirmDismiss) {
+      setConfirmDismiss(true)
+      if (confirmTimerRef.current !== undefined) window.clearTimeout(confirmTimerRef.current)
+      confirmTimerRef.current = window.setTimeout(() => setConfirmDismiss(false), 4000)
+      return
+    }
+    if (confirmTimerRef.current !== undefined) {
+      window.clearTimeout(confirmTimerRef.current)
+      confirmTimerRef.current = undefined
+    }
+    setConfirmDismiss(false)
     setDismissPending(true); setDismissError('')
-    const result = await dismissHiredAgent(session.id)
-    if (!result.ok) setDismissError(result.reason === 'agent-busy' ? tr('ui.agentCard.dismissBusy') : tr('ui.agentCard.dismissFailed'))
+    const result = await dismissTeamMember(projectId, memberId)
+    if (!result.ok) {
+      setDismissError(result.reason === 'agent-busy' ? tr('ui.agentCard.dismissBusy') : tr('ui.agentCard.dismissFailed'))
+      setDismissPending(false)
+      return
+    }
     setDismissPending(false)
+    if (!result.resetOnly) onCloseRef.current()
   }
   const stopSession = async () => {
     if (!session || interruptPending) return
@@ -202,9 +233,21 @@ const AgentCard: React.FC<AgentCardProps> = ({ agentId, agent, sessions = [], tr
       <div className="ac-state-row">
         <span className={`ac-state state-${isMain ? (insp.main?.state ?? session?.main?.state ?? 'unknown') : insp.state}`}>{stateText}</span>
         {elapsed && <span className="ac-elapsed" title={done ? tr('ui.agentCard.tookTitle') : tr('ui.agentCard.forTitle')}>{done ? tr('ui.agentCard.took', { elapsed }) : tr('ui.agentCard.for', { elapsed })}</span>}
-        {isMain && session?.controllable && <span className="ac-controllable" title={tr('ui.agentCard.controllable')}>Zentty</span>}
         {canInterrupt && <button className="ac-stop" onClick={() => void stopSession()} disabled={interruptPending}>{interruptPending ? '…' : `⏹ ${tr('ui.agentCard.stop')}`}</button>}
-        {canDismiss && <button className="ac-stop" data-testid="agent-card-dismiss" onClick={() => void releaseHome()} disabled={dismissPending}>{dismissPending ? '…' : tr('ui.agentCard.dismiss')}</button>}
+        {canDismiss && (
+          <button
+            className="ac-stop"
+            data-testid="agent-card-dismiss"
+            onClick={() => void releaseMember()}
+            disabled={dismissPending}
+          >
+            {dismissPending
+              ? '…'
+              : confirmDismiss
+                ? (isDefaultLead ? tr('ui.agentCard.confirmResetChat') : tr('ui.agentCard.confirmDismiss'))
+                : (isDefaultLead ? tr('ui.agentCard.resetChat') : tr('ui.agentCard.dismiss'))}
+          </button>
+        )}
       </div>
       {interruptError && <div className="ac-stop-error" role="alert">{interruptError}</div>}
       {dismissError && <div className="ac-stop-error" role="alert">{dismissError}</div>}
@@ -301,7 +344,8 @@ const AgentCard: React.FC<AgentCardProps> = ({ agentId, agent, sessions = [], tr
           <div className="ac-section ac-where">
             <div className="ac-h">{tr('ui.agentCard.where')}</div>
             <div className="ac-text">
-              {insp.project ?? <span className="ac-empty">{tr('ui.agentCard.noProject')}</span>}
+              {insp.project ?? agent?.project ?? <span className="ac-empty">{tr('ui.agentCard.noProject')}</span>}
+              {assignedScope ? ` · ${tr('ui.agentCard.scope', { scope: assignedScope })}` : ''}
               {insp.title ? ` · ${insp.title}` : ''}
               {shortSession(insp.sessionId) ? <span className="ac-muted"> · {tr('ui.agentCard.session', { id: shortSession(insp.sessionId)! })}</span> : <span className="ac-empty"> · {tr('ui.agentCard.noSession')}</span>}
             </div>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { formatUsageAge, formatUsageCountdown, groupUsageLimits, hasUsageData, readSessionsExpanded, reduceMeters, shouldShowUsageLimit, sortUsageLimits, usageLimitLabel, usageLimitTone, usageLimitUpdatedLabel, usagePaceTone, usageRemaining, writeSessionsExpanded, type UsageLimit } from '../src/meters'
+import { cliHintTip, formatUsageAge, formatUsageCountdown, groupUsageLimits, hasUsageData, readSessionsExpanded, reduceMeters, shouldShowCliHint, shouldShowUsageLimit, sortUsageLimits, usageLimitLabel, usageLimitTone, usageLimitUpdatedLabel, usagePaceTone, usageRemaining, writeSessionsExpanded, type SessionStatus, type UsageLimit } from '../src/meters'
 
 describe('office usage limits', () => {
   it('shows remaining availability and resets expired windows to full', () => {
@@ -122,5 +122,20 @@ describe('office usage limits', () => {
     expect(readSessionsExpanded(storage)).toBe(true)
     writeSessionsExpanded(storage, false)
     expect(readSessionsExpanded(storage)).toBe(false)
+  })
+
+  it('shows the CLI hint for transcript estimates or missing quota rows and hides it with full CLI data', () => {
+    const cliSession: SessionStatus = {
+      sessionId: 'cli-1', source: 'statusline', cost: 1, durationMs: 1000, linesAdded: 0, linesRemoved: 0,
+      context: { used: 10, size: 200000, input: 20000, output: 100 }, burn: { dollarsPerMin: 0.1, tokensPerMin: 1000 },
+    }
+    const transcriptSession: SessionStatus = { ...cliSession, sessionId: 'tr-1', source: 'transcript', cost: 0 }
+    const quota: UsageLimit = { agent: 'claude', family: 'claude', fiveHour: 20, updatedAt: 1 }
+
+    expect(shouldShowCliHint([transcriptSession], [quota])).toBe(true)
+    expect(shouldShowCliHint([cliSession], [])).toBe(true)
+    expect(shouldShowCliHint([cliSession], [quota])).toBe(false)
+    expect(cliHintTip()).toHaveLength(2)
+    expect(cliHintTip()[1]).toContain('agent-office install-hooks')
   })
 })

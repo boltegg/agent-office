@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/alexpalyan/agent-office/internal/statedb"
+	"github.com/alexpalyan/agent-office/internal/transcript"
 )
 
 func newPersistentStatusStore(t *testing.T) (*StatusStore, *statedb.DB) {
@@ -259,4 +260,82 @@ func floatPtrValue(v *float64) any {
 		return nil
 	}
 	return *v
+}
+
+func TestStatusStoreTranscriptEstimateAndCLIPriority(t *testing.T) {
+	store, _ := newPersistentStatusStore(t)
+	now := time.UnixMilli(1_000_000)
+	store.now = func() time.Time { return now }
+
+	est := transcript.MeterEstimate{
+		Model:         "gemini-4-neon-high",
+		ContextTokens: 200_000,
+		WindowSize:    1_000_000,
+		Basis:         "table",
+		Approximate:   false,
+		LastInput:     200_000,
+		LastOutput:    500,
+		RecentSamples: []transcript.TokenSample{
+			{AtMs: now.Add(-2 * time.Minute).UnixMilli(), Tokens: 100_000},
+			{AtMs: now.Add(-1 * time.Minute).UnixMilli(), Tokens: 100_000},
+		},
+	}
+
+	ev := store.IngestTranscriptEstimate("antigravity:s1", "agent-office", est, false)
+	if ev == nil || ev["type"] != "session_status" {
+		t.Fatalf("expected session_status event, got %#v", ev)
+	}
+	rec := ev["session"].(SessionStatus)
+	if rec.Source != "transcript" || rec.Context == nil || rec.Context.Used != 20 || rec.Estimate == nil || *rec.Estimate.Tokens != 200_000 {
+		t.Fatalf("unexpected transcript session record: %#v", rec)
+	}
+	if rec.Burn.TokensPerMin != 100_000 {
+		t.Fatalf("tokensPerMin = %d, want 100000", rec.Burn.TokensPerMin)
+	}
+
+	// Unchanged re-ingest does not emit a duplicate broadcast.
+	if dup := store.IngestTranscriptEstimate("antigravity:s1", "agent-office", est, false); dup != nil {
+		t.Fatalf("expected nil for unchanged estimate, got %#v", dup)
+	}
+
+	// Compacted resets context usage to 0.
+	compactedEv := store.IngestTranscriptEstimate("antigravity:s1", "agent-office", est, true)
+	if compactedEv == nil {
+		t.Fatal("expected compacted event")
+	}
+	compactedRec := compactedEv["session"].(SessionStatus)
+	if !compactedRec.Estimate.Compacted || compactedRec.Context.Used != 0 || compactedRec.Estimate.Tokens != nil {
+		t.Fatalf("unexpected compacted record: %#v", compactedRec)
+	}
+
+	// Transcript burn rate decays to 0 after StatusBurnWindow (5 min).
+	now = now.Add(StatusBurnWindow + time.Second)
+	if got := store.Summary().Sessions[0].Burn.TokensPerMin; got != 0 {
+		t.Fatalf("expected decayed burn rate 0, got %d", got)
+	}
+
+	// Authoritative CLI statusline upgrades the session and clears Estimate.
+	cliEv := store.Ingest(map[string]any{
+		"type":      "session_status",
+		"sessionId": "antigravity:s1",
+		"model":     "CLI Model",
+		"cost":      1.25,
+		"context":   map[string]any{"used": 35.0, "size": 1000000.0, "input": 350000.0, "output": 1000.0},
+	})
+	if cliEv == nil {
+		t.Fatal("expected CLI session_status event")
+	}
+	cliRec := cliEv["session"].(SessionStatus)
+	if cliRec.Source != "statusline" || cliRec.Estimate != nil || cliRec.Cost != 1.25 || !store.HasStatusLine("antigravity:s1") {
+		t.Fatalf("CLI upgrade failed: %#v", cliRec)
+	}
+
+	// Subsequent transcript estimates are ignored once CLI statusline is present.
+	if ignored := store.IngestTranscriptEstimate("antigravity:s1", "agent-office", est, false); ignored != nil {
+		t.Fatalf("expected transcript estimate to be ignored after CLI statusline, got %#v", ignored)
+	}
+	after := store.Summary().Sessions[0]
+	if after.Source != "statusline" || after.Model != "CLI Model" || after.Cost != 1.25 {
+		t.Fatalf("CLI session was overwritten: %#v", after)
+	}
 }
