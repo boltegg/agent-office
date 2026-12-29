@@ -78,6 +78,7 @@ func runRelayWithProcessLookup(c *Client, tool, event string, stdin io.Reader, s
 				if status, respBytes, err := c.DoSigned(http.MethodPost, path, raw, c.requestTimeout()); err == nil && status == http.StatusOK {
 					writeStopPromptDecision(stdout, c.Token, claimNonce, respBytes)
 				}
+				reportCodexUsage(c, payload)
 				return
 			}
 		}
@@ -88,10 +89,14 @@ func runRelayWithProcessLookup(c *Client, tool, event string, stdin io.Reader, s
 	}
 	_, _, _ = c.DoSigned(http.MethodPost, path, raw, DefaultTimeout)
 	if tool == "codex" {
-		if rollout := codexRolloutPath(c.HomeDir, tools.Short(payload["transcript_path"], 400)); rollout != "" {
-			if limits := ReadCodexUsageTail(rollout); len(limits) > 0 {
-				postUsageReport(c, "codex", "codex", limits)
-			}
+		reportCodexUsage(c, payload)
+	}
+}
+
+func reportCodexUsage(c *Client, payload map[string]any) {
+	if rollout := codexRolloutPath(c.HomeDir, tools.Short(payload["transcript_path"], 400)); rollout != "" {
+		if limits := ReadCodexUsageTail(rollout); len(limits) > 0 {
+			postUsageReport(c, "codex", "codex", limits)
 		}
 	}
 }

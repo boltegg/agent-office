@@ -1,10 +1,15 @@
 package hook
 
 import (
+	"bytes"
 	"encoding/json"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -105,5 +110,66 @@ func TestParseAntigravityUsage(t *testing.T) {
 	}
 	if _, ok := got["claude-gpt"]; ok {
 		t.Fatalf("disabled quota must be skipped: %#v", got)
+	}
+}
+
+func TestCodexStopHookReportsUsageLimits(t *testing.T) {
+	codexHome := t.TempDir()
+	t.Setenv("CODEX_HOME", codexHome)
+	rolloutDir := filepath.Join(codexHome, "sessions", "2026", "12", "29")
+	if err := os.MkdirAll(rolloutDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rolloutPath := filepath.Join(rolloutDir, "rollout-test.jsonl")
+	rolloutLine := `{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":12,"window_minutes":300,"resets_at":1799000000},"secondary":{"used_percent":34,"window_minutes":10080,"resets_at":1799500000}}}}` + "\n"
+	if err := os.WriteFile(rolloutPath, []byte(rolloutLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var gotStatus map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/hook/codex":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		case "/status":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			gotStatus = body
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	client := &Client{
+		HomeDir: t.TempDir(),
+		BaseURL: ts.URL,
+		Token:   "test-token",
+		HTTP:    ts.Client(),
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"session_id":      "sid-stop-1",
+		"hook_event_name": "Stop",
+		"transcript_path": rolloutPath,
+	})
+	var stdout bytes.Buffer
+	RunRelay(client, "codex", "Stop", bytes.NewReader(payload), &stdout)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotStatus == nil {
+		t.Fatalf("expected /status usage_report on Codex Stop hook")
+	}
+	if gotStatus["type"] != "usage_report" || gotStatus["agent"] != "codex" || gotStatus["family"] != "codex" {
+		t.Fatalf("unexpected status payload: %#v", gotStatus)
+	}
+	limits, _ := gotStatus["rateLimits"].(map[string]any)
+	if limits["fiveHour"] != float64(12) || limits["sevenDay"] != float64(34) {
+		t.Fatalf("unexpected rateLimits: %#v", limits)
 	}
 }
