@@ -156,7 +156,7 @@ function createGlowMaskTexture(pixels: Uint8ClampedArray, w: number, h: number):
   }
   ctx.putImageData(image, 0, 0)
   const texture = Texture.from(canvas)
-  texture.source.scaleMode = 'nearest'
+  texture.source.scaleMode = 'linear'
   return texture
 }
 

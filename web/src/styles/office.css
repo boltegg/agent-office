@@ -498,7 +498,7 @@ html[data-fit] .app-wrapper {
 }
 
 .char-sprite {
-  image-rendering: pixelated;
+  image-rendering: auto;
   display: block;
 }
 
@@ -510,7 +510,7 @@ html[data-fit] .app-wrapper {
 .char-hat {
   position: absolute;
   height: auto;
-  image-rendering: pixelated;
+  image-rendering: auto;
   pointer-events: none;
 }
 
@@ -1016,7 +1016,7 @@ html[data-fit] .app-wrapper {
 .slack-avatar-img {
   width: 100%;
   height: 100%;
-  image-rendering: pixelated;
+  image-rendering: auto;
   position: absolute;
   inset: 0;
   z-index: 1;
@@ -1209,7 +1209,7 @@ html[data-fit] .app-wrapper {
   width: 13px;
   height: 13px;
   border-radius: 50%;
-  image-rendering: pixelated;
+  image-rendering: auto;
   opacity: 0.55;
   border: 1px solid rgba(204,120,92,0.3);
 }
@@ -1457,7 +1457,7 @@ html[data-fit] .app-wrapper {
 .effect-bubble-img {
   height: 24px;
   width: auto;
-  image-rendering: pixelated;
+  image-rendering: auto;
   display: block;
   filter: drop-shadow(0 1px 2px rgba(0,0,0,0.5));
 }

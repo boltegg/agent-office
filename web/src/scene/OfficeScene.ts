@@ -195,8 +195,8 @@ export class OfficeScene {
       width: this.viewW,
       height: this.viewH,
       backgroundAlpha: 0,
-      antialias: false,
-      resolution: typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 1.5) : 1,
+      antialias: true,
+      resolution: typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1,
       powerPreference: 'low-power',
       autoDensity: true,
     })

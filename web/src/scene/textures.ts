@@ -1,7 +1,7 @@
 /**
  * textures.ts — Resilient PixiJS v8 texture loading with retry/backoff
- * matching ResilientImg (3 s delay, up to 5 attempts) and nearest-neighbor
- * scaling for pixel-art sprites. Also tracks room/theme textures so unused
+ * matching ResilientImg (3 s delay, up to 5 attempts) and linear/mipmap
+ * scaling for smooth sprites. Also tracks room/theme textures so unused
  * ones can be unloaded on theme or room change.
  */
 
@@ -20,9 +20,9 @@ function wait(ms: number): Promise<void> {
 /**
  * Load a texture by URL with up to MAX_ATTEMPTS retries.
  * @param url Asset URL (e.g. '/sprites/characters/Claude-1-front-left.png')
- * @param pixelated Set scaleMode to 'nearest' (default true for sprites)
+ * @param _pixelated Kept for caller compatibility; textures always use linear/mipmap smoothing.
  */
-export function loadTexture(url: string, pixelated = true): Promise<Texture | null> {
+export function loadTexture(url: string, _pixelated = false): Promise<Texture | null> {
   const existing = loadedTextures.get(url)
   if (existing && !existing.destroyed) return Promise.resolve(existing)
 
@@ -34,10 +34,11 @@ export function loadTexture(url: string, pixelated = true): Promise<Texture | nu
       try {
         const tex = await Assets.load<Texture>({
           src: url,
-          data: { scaleMode: pixelated ? 'nearest' : 'linear' },
+          data: { scaleMode: 'linear', autoGenerateMipmaps: true },
         })
         if (tex && !tex.destroyed) {
-          tex.source.scaleMode = pixelated ? 'nearest' : 'linear'
+          tex.source.scaleMode = 'linear'
+          tex.source.autoGenerateMipmaps = true
           loadedTextures.set(url, tex)
           inflight.delete(url)
           return tex
